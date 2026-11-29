@@ -42,6 +42,8 @@ pub(crate) enum Task {
     StorageLocations,
     /// Reset stalled merges and purge expired leases.
     Merges,
+    /// Delete events older than `EVENTS_RETENTION_DAYS`.
+    Events,
 }
 
 impl Task {
@@ -53,6 +55,7 @@ impl Task {
             Self::Parts => "cleanup:parts",
             Self::StorageLocations => "cleanup:storage-locations",
             Self::Merges => "cleanup:merges",
+            Self::Events => "cleanup:events",
         }
     }
 }
@@ -64,7 +67,7 @@ const SCHEDULES: [(Duration, &[Task]); 4] = [
         Duration::from_mins(10),
         &[Task::Parts, Task::StorageLocations],
     ),
-    (Duration::from_hours(1), &[Task::Merges]),
+    (Duration::from_hours(1), &[Task::Merges, Task::Events]),
     (
         Duration::from_hours(24),
         &[Task::CacheEntries, Task::OrphanedStorage],
@@ -81,6 +84,7 @@ pub(crate) struct CleanupSummary {
     pub(crate) deleted_folders: u64,
     pub(crate) deleted_objects: u64,
     pub(crate) deleted_bytes: u64,
+    pub(crate) deleted_events: u64,
     pub(crate) inspected_folders: u64,
     pub(crate) authorized_folders: u64,
     pub(crate) grace_period_folders: u64,
@@ -123,6 +127,8 @@ pub(crate) struct Cleanup {
     disabled: bool,
     retention: Option<Duration>,
     orphan_grace_period: Duration,
+    /// `None` keeps events forever.
+    events_retention: Option<Duration>,
     running: Mutex<HashSet<Task>>,
 }
 
@@ -133,6 +139,9 @@ impl Cleanup {
             disabled: config.disable_cleanup_jobs,
             retention: config.cache_retention,
             orphan_grace_period: config.orphaned_storage_grace_period,
+            events_retention: Some(config.w3.events_retention_days)
+                .filter(|days| *days != 0)
+                .map(|days| Duration::from_hours(u64::from(days).saturating_mul(24))),
             running: Mutex::new(HashSet::new()),
         }
     }
@@ -154,7 +163,9 @@ impl Cleanup {
         };
         let started = Instant::now();
         let mut summary = CleanupSummary {
-            skipped: self.disabled || (task == Task::CacheEntries && self.retention.is_none()),
+            skipped: self.disabled
+                || (task == Task::CacheEntries && self.retention.is_none())
+                || (task == Task::Events && self.events_retention.is_none()),
             ..CleanupSummary::default()
         };
         let mut failures = Vec::new();
@@ -177,6 +188,7 @@ impl Cleanup {
                 Task::Parts => self.parts(&mut summary, &mut failures).await,
                 Task::StorageLocations => self.storage_locations(&mut summary, &mut failures).await,
                 Task::Merges => self.merges(&mut summary).await,
+                Task::Events => self.events(&mut summary).await,
             }
         };
         drop(running);
@@ -374,6 +386,17 @@ impl Cleanup {
                 return Ok(());
             }
         }
+    }
+
+    async fn events(&self, summary: &mut CleanupSummary) -> Result<()> {
+        // Runs only with a retention period; without one the run is marked skipped.
+        let Some(retention) = self.events_retention else {
+            return Ok(());
+        };
+        let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = now_ms().saturating_sub(retention_ms);
+        summary.deleted_events = crate::w3::events::prune(&self.storage.db, cutoff).await?;
+        Ok(())
     }
 
     async fn merges(&self, summary: &mut CleanupSummary) -> Result<()> {

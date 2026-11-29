@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _, future, stream};
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{CaseStatement, Expr, ExprTrait as _, Func};
 use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait, EntityTrait as _, IntoActiveModel as _,
@@ -88,6 +88,8 @@ pub(crate) struct CacheEntryMatch {
 pub(crate) struct DownloadUrlMatch {
     pub(crate) download_url: String,
     pub(crate) entry: CacheEntry,
+    /// Size of the payload, when recorded.
+    pub(crate) size_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,6 +673,7 @@ impl Storage {
             version: Set(identity.version.clone()),
             scope: Set(identity.scope.clone()),
             repo_id: Set(identity.repo_id.clone()),
+            owner_id: Set(identity.owner_id.clone()),
             reservation_hash: Set(Some(identity.reservation_hash())),
             capability_hash: Set(Some(capability_hash(&capability))),
             ..Default::default()
@@ -687,7 +690,19 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete_upload(&self, identity: &EntryIdentity) -> Result<Option<Upload>> {
+        Ok(self
+            .complete_upload_sized(identity)
+            .await?
+            .map(|(upload, _size_bytes)| upload))
+    }
+
+    /// Completes an upload and returns it with the bytes of its payload.
+    pub(crate) async fn complete_upload_sized(
+        &self,
+        identity: &EntryIdentity,
+    ) -> Result<Option<(Upload, i64)>> {
         let upload = uploads::Entity::find()
             .filter(
                 uploads::COLUMN
@@ -727,6 +742,7 @@ impl Storage {
         let size_bytes = parts
             .values()
             .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
+        let size_bytes = i64::try_from(size_bytes).unwrap_or(i64::MAX);
         let location = StorageLocation {
             id: uuid::Uuid::new_v4().to_string(),
             folder_name: upload.folder_name.clone(),
@@ -735,7 +751,7 @@ impl Storage {
             merged_at: None,
             parts_deleted_at: None,
             last_downloaded_at: None,
-            size_bytes: Some(i64::try_from(size_bytes).unwrap_or(i64::MAX)),
+            size_bytes: Some(size_bytes),
         };
 
         self.promote_upload(identity, &upload, &location).await?;
@@ -753,7 +769,7 @@ impl Storage {
                 tracing::warn!(%error, "Eager Merge failed to start after upload completion");
             }
         }
-        Ok(Some(upload))
+        Ok(Some((upload, size_bytes)))
     }
 
     /// Turns a completed upload into a storage location and points the cache entry at it.
@@ -778,6 +794,11 @@ impl Storage {
         let entry = cache_entries::ActiveModel {
             updated_at: Set(now_ms()),
             location_id: Set(location.id.clone()),
+            // A save by a token that names no owner keeps the one an earlier save recorded.
+            owner_id: identity
+                .owner_id
+                .clone()
+                .map_or(NotSet, |owner_id| Set(Some(owner_id))),
             ..Default::default()
         };
         if let Some(id) = existing {
@@ -1107,6 +1128,7 @@ impl Storage {
                 return Ok(Some(DownloadUrlMatch {
                     download_url: default_url,
                     entry,
+                    size_bytes: location.size_bytes,
                 }));
             };
 
@@ -1135,6 +1157,7 @@ impl Storage {
             return Ok(Some(DownloadUrlMatch {
                 download_url,
                 entry,
+                size_bytes: location.size_bytes,
             }));
         }
         tracing::warn!("exhausted Dangling Cache Entry purge attempts; returning cache miss");

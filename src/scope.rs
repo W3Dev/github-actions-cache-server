@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::config::Config;
 use crate::error::{Failure, Result};
+use crate::w3::{Rejection, TokenContext};
 
 /// Permission bit that allows restoring from a scope.
 const READ_PERMISSION: u32 = 1;
@@ -67,6 +68,24 @@ pub(crate) struct Unauthorized(pub(crate) &'static str);
 struct Claims {
     ac: Option<String>,
     repository_id: Option<String>,
+    // The fork's attribution claims. Any JSON type is accepted: an unexpected shape must cost
+    // the event its field, never the request its token.
+    repository_owner_id: Option<serde_json::Value>,
+    run_id: Option<serde_json::Value>,
+    job_id: Option<serde_json::Value>,
+    runner_id: Option<serde_json::Value>,
+}
+
+impl Claims {
+    fn context(&self) -> TokenContext {
+        TokenContext::from_claims(
+            self.repository_owner_id.as_ref(),
+            self.repository_id.as_deref(),
+            self.run_id.as_ref(),
+            self.job_id.as_ref(),
+            self.runner_id.as_ref(),
+        )
+    }
 }
 
 /// Matches the original server's OIDC and JWKS fetch timeout.
@@ -268,34 +287,51 @@ impl TokenVerifier {
     }
 
     /// Authorizes a request from its `Authorization: Bearer` runtime token.
+    #[cfg(test)]
     pub(crate) async fn cache_scope(
         &self,
         headers: &HeaderMap,
     ) -> Result<CacheScope, Unauthorized> {
+        self.cache_access(headers)
+            .await
+            .map(|(scope, _context)| scope)
+            .map_err(|rejection| rejection.reason)
+    }
+
+    /// Authorizes a request like [`Self::cache_scope`], and says whose it is: the token's owner,
+    /// repository and job. A rejection carries them too once the token was verified.
+    pub(crate) async fn cache_access(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(CacheScope, TokenContext), Box<Rejection>> {
         let token = headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(Unauthorized("Authorization header missing or malformed"))?;
+            .ok_or_else(|| {
+                Rejection::unknown(Unauthorized("Authorization header missing or malformed"))
+            })?;
         let claims = self.claims(token).await.map_err(|error| {
             tracing::debug!(reason = rejection_reason(&error), "invalid token");
-            Unauthorized("Invalid token")
+            Rejection::unknown(Unauthorized("Invalid token"))
         })?;
+        let context = claims.context();
+        let reject = |reason| Rejection::known(Unauthorized(reason), context.clone());
         let Some(scopes) = claims.ac.filter(|ac| !ac.is_empty()) else {
-            return Err(Unauthorized("Token does not contain cache scopes"));
+            return Err(reject("Token does not contain cache scopes"));
         };
         let scopes: Vec<ScopeGrant> = serde_json::from_str(&scopes)
-            .map_err(|_parse_error| Unauthorized("Invalid JSON in cache scopes"))?;
+            .map_err(|_parse_error| reject("Invalid JSON in cache scopes"))?;
         if scopes.is_empty() {
-            return Err(Unauthorized("Token does not contain any cache scopes"));
+            return Err(reject("Token does not contain any cache scopes"));
         }
         if scopes.iter().any(|grant| grant.scope.is_empty()) {
-            return Err(Unauthorized("Invalid cache scopes"));
+            return Err(reject("Invalid cache scopes"));
         }
         let Some(repo_id) = claims.repository_id.filter(|id| !id.is_empty()) else {
-            return Err(Unauthorized("Token does not contain repository id"));
+            return Err(reject("Token does not contain repository id"));
         };
-        Ok(CacheScope { scopes, repo_id })
+        Ok((CacheScope { scopes, repo_id }, context))
     }
 }
 

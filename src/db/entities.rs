@@ -29,6 +29,8 @@ pub(crate) mod cache_entries {
         pub(crate) repo_id: String,
         pub(crate) updated_at: i64,
         pub(crate) location_id: String,
+        /// Numeric id of the organization that saved it; `None` before owners were recorded.
+        pub(crate) owner_id: Option<String>,
         #[sea_orm(belongs_to, from = "location_id", to = "id")]
         pub(crate) location: HasOne<super::storage_locations::Entity>,
     }
@@ -92,6 +94,8 @@ pub(crate) mod uploads {
         /// SHA-256 of the capability in the upload's URL; uploads from before it was added have
         /// none.
         pub(crate) capability_hash: Option<String>,
+        /// Numeric id of the organization that reserved it.
+        pub(crate) owner_id: Option<String>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

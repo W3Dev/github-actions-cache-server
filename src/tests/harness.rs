@@ -236,6 +236,20 @@ impl TestServer {
     pub(crate) fn client(&self) -> CacheClient {
         CacheClient::new(&self.url, &[(SCOPE, 3)])
     }
+
+    /// A client whose token also carries `claims`, such as `repository_owner_id`.
+    pub(crate) fn client_with(&self, claims: &serde_json::Value) -> CacheClient {
+        CacheClient::with_claims(&self.url, &[(SCOPE, 3)], claims)
+    }
+
+    /// A variable the server was configured with.
+    pub(crate) fn var(&self, name: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 pub(crate) fn byte_stream(data: impl Into<Bytes>) -> ByteStream {
@@ -299,6 +313,7 @@ pub(crate) fn entry(key: &str, location_id: &str, updated_at: i64) -> CacheEntry
         repo_id: REPO_ID.to_owned(),
         updated_at,
         location_id: location_id.to_owned(),
+        owner_id: None,
     }
 }
 
@@ -340,6 +355,7 @@ pub(crate) fn identity(key: &str) -> EntryIdentity {
         version: VERSION.to_owned(),
         scope: SCOPE.to_owned(),
         repo_id: REPO_ID.to_owned(),
+        owner_id: None,
     }
 }
 
@@ -387,16 +403,28 @@ const SERVICE: &str = "twirp/github.actions.results.api.v1.CacheService";
 
 impl CacheClient {
     pub(crate) fn new(base: &str, scopes: &[(&str, i64)]) -> Self {
+        Self::with_claims(base, scopes, &serde_json::json!({}))
+    }
+
+    pub(crate) fn with_claims(
+        base: &str,
+        scopes: &[(&str, i64)],
+        extra: &serde_json::Value,
+    ) -> Self {
         let scopes: Vec<_> = scopes
             .iter()
             .map(|(scope, permission)| {
                 serde_json::json!({ "Scope": scope, "Permission": permission })
             })
             .collect();
-        let claims = serde_json::json!({
+        let mut claims = serde_json::json!({
             "ac": serde_json::to_string(&scopes).unwrap(),
             "repository_id": REPO_ID,
         });
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
@@ -408,6 +436,12 @@ impl CacheClient {
             base: base.to_owned(),
             token,
         }
+    }
+
+    /// The same client with a different bearer token, e.g. a malformed one.
+    pub(crate) fn with_token(mut self, token: &str) -> Self {
+        token.clone_into(&mut self.token);
+        self
     }
 
     pub(crate) async fn twirp(&self, method: &str, body: &serde_json::Value) -> reqwest::Response {
@@ -483,6 +517,17 @@ impl CacheClient {
             )
             .await;
         assert_eq!(finalized.status(), 200, "upload is finalized");
+    }
+
+    /// The HTTP status of a lookup for `key`.
+    pub(crate) async fn restore_status(&self, key: &str) -> u16 {
+        self.twirp(
+            "GetCacheEntryDownloadURL",
+            &serde_json::json!({ "key": key, "version": VERSION }),
+        )
+        .await
+        .status()
+        .as_u16()
     }
 
     /// The matched key and downloaded bytes, or `None` on a cache miss.

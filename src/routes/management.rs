@@ -33,12 +33,13 @@ use crate::config::Config;
 use crate::db::{CacheEntry, StorageLocation, cache_entries, storage_locations};
 use crate::error::Failure;
 use crate::storage::{CacheEntryMatch, CacheQuery, LocationDeletion};
+use crate::w3::routes as w3;
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
 
 /// An error in the shape of the original oRPC API: `{ defined, code, status, message }`.
 #[derive(Debug, Serialize)]
-struct ApiError {
+pub(crate) struct ApiError {
     defined: bool,
     code: &'static str,
     #[serde(serialize_with = "serialize_status")]
@@ -74,7 +75,7 @@ impl ApiError {
         }
     }
 
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", message)
     }
 }
@@ -104,7 +105,7 @@ impl IntoResponse for ApiError {
 
 /// Query parameters; repeated (`a=1&a=2`) and bracketed (`a[]=1`, `a[0]=1`) keys collect into
 /// lists, and a repeated single value is rejected.
-struct Query<T>(T);
+pub(crate) struct Query<T>(pub(crate) T);
 
 impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Query<T> {
     type Rejection = ApiError;
@@ -439,6 +440,8 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(match_cache_entry))
         .routes(routes!(list_cache_entries, delete_cache_entries))
         .routes(routes!(get_storage_location, delete_storage_location))
+        .routes(routes!(w3::get_allowed_owners, w3::put_allowed_owners))
+        .routes(routes!(w3::list_events))
         .split_for_parts();
     openapi.info = InfoBuilder::new()
         .title("Cache Server Management API")

@@ -1,0 +1,37 @@
+//! Multi-tenant additions of the W3 fork: owner allowlist, event log and readiness probe.
+//!
+//! Kept in one module tree, apart from upstream's, so that rebasing onto a new upstream release
+//! only touches the few call sites that hook into it.
+
+mod auth;
+mod config;
+pub(crate) mod entities;
+pub(crate) mod events;
+pub(crate) mod health;
+mod owners;
+pub(crate) mod routes;
+
+use std::sync::Arc;
+
+pub(crate) use self::auth::{Rejection, TokenContext};
+pub(crate) use self::config::W3Config;
+pub(crate) use self::events::{EventKind, EventRecorder, NewEvent};
+pub(crate) use self::owners::Owners;
+use crate::db::Db;
+use crate::error::Result;
+
+/// Everything the fork adds, shared by request handlers.
+#[derive(Debug)]
+pub(crate) struct W3 {
+    pub(crate) owners: Owners,
+    pub(crate) events: EventRecorder,
+}
+
+impl W3 {
+    pub(crate) async fn new(config: &W3Config, db: &Db) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            owners: Owners::load(config, db).await?,
+            events: EventRecorder::spawn(db.clone(), config.event_queue_capacity),
+        }))
+    }
+}

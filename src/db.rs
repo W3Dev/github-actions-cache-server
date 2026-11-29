@@ -286,6 +286,9 @@ pub(crate) struct EntryIdentity {
     pub(crate) version: String,
     pub(crate) scope: String,
     pub(crate) repo_id: String,
+    /// Organization that owns the repository, when the token says; not part of the identity
+    /// (a repository has one owner), so it never enters the reservation hash.
+    pub(crate) owner_id: Option<String>,
 }
 
 impl EntryIdentity {

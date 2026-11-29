@@ -1,0 +1,265 @@
+//! Management API endpoints of the fork: the owner allowlist and the event log.
+#![expect(
+    unused_qualifications,
+    reason = "utoipa's path macro qualifies `params(...)` types"
+)]
+
+use std::collections::BTreeSet;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use sea_orm::{EntityTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _};
+use serde::{Deserialize, Deserializer, Serialize};
+use utoipa::{IntoParams, ToSchema};
+
+use super::config::is_owner_id;
+use super::entities::events;
+use super::events::EventKind;
+use crate::routes::AppState;
+use crate::routes::management::{ApiError, Query};
+
+/// An organization id, as a string or an integer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OwnerId(String);
+
+impl<'de> Deserialize<'de> for OwnerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Number(u64),
+        }
+        let id = match Raw::deserialize(deserializer)? {
+            Raw::Text(text) => text.trim().to_owned(),
+            Raw::Number(number) => number.to_string(),
+        };
+        if is_owner_id(&id) {
+            Ok(Self(id))
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "{id:?} is not a numeric owner id"
+            )))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AllowedOwnersUpdate {
+    /// Numeric organization ids (`repository_owner_id`); replaces the stored list.
+    #[schema(value_type = Vec<String>)]
+    owner_ids: Vec<OwnerId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AllowedOwners {
+    /// Ids stored in the database through this API.
+    owner_ids: Vec<String>,
+    /// Ids from `ALLOWED_OWNER_IDS`, which this API cannot change.
+    env_owner_ids: Vec<String>,
+    /// Whether `REQUIRE_OWNER_ALLOWLIST` enforces the union of both lists.
+    enforced: bool,
+}
+
+fn allowed_owners(state: &AppState) -> Json<AllowedOwners> {
+    Json(AllowedOwners {
+        owner_ids: state.w3.owners.stored(),
+        env_owner_ids: state.w3.owners.env_ids(),
+        enforced: state.w3.owners.required(),
+    })
+}
+
+/// Get allowed owners
+///
+/// The organizations allowed to use the cache when `REQUIRE_OWNER_ALLOWLIST` is on: the stored
+/// ids, and separately those from `ALLOWED_OWNER_IDS`.
+#[utoipa::path(
+    get,
+    path = "/allowed-owners",
+    tag = "Tenancy",
+    responses((status = 200, body = AllowedOwners)),
+)]
+pub(crate) async fn get_allowed_owners(State(state): State<AppState>) -> Json<AllowedOwners> {
+    allowed_owners(&state)
+}
+
+/// Replace allowed owners
+///
+/// Replaces the stored list of organization ids. Takes effect immediately in this process and
+/// survives restarts; ids from `ALLOWED_OWNER_IDS` stay allowed regardless.
+#[utoipa::path(
+    put,
+    path = "/allowed-owners",
+    tag = "Tenancy",
+    request_body = AllowedOwnersUpdate,
+    responses((status = 200, body = AllowedOwners)),
+)]
+pub(crate) async fn put_allowed_owners(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<AllowedOwners>, ApiError> {
+    let update: AllowedOwnersUpdate = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?;
+    let owner_ids: BTreeSet<String> = update.owner_ids.into_iter().map(|id| id.0).collect();
+    state
+        .w3
+        .owners
+        .replace(&state.storage.db, owner_ids)
+        .await?;
+    Ok(allowed_owners(&state))
+}
+
+const DEFAULT_EVENT_LIMIT: u64 = 100;
+const MAX_EVENT_LIMIT: u64 = 500;
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(crate) struct EventFilter {
+    /// Only events of this organization
+    owner_id: Option<String>,
+    /// Only events of this repository
+    repo_id: Option<String>,
+    /// Only events of this workflow run
+    run_id: Option<String>,
+    /// Only events of this job
+    job_id: Option<String>,
+    /// Only events of this kind
+    #[param(value_type = Option<EventKind>)]
+    kind: Option<String>,
+    /// Only events at or after this time, in milliseconds since the Unix epoch
+    since: Option<i64>,
+    /// Page size, 1 to 500 (default 100); larger values are capped
+    limit: Option<u64>,
+    /// `nextCursor` of the previous page
+    cursor: Option<String>,
+}
+
+/// One logged event; fields that do not apply are `null`.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Event {
+    id: i64,
+    /// Milliseconds since the Unix epoch
+    at: i64,
+    kind: EventKind,
+    /// The key restored or saved; for a restore miss, the key asked for
+    key: Option<String>,
+    version: Option<String>,
+    scope: Option<String>,
+    owner_id: Option<String>,
+    repo_id: Option<String>,
+    run_id: Option<String>,
+    job_id: Option<String>,
+    runner_id: Option<String>,
+    bytes: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+impl From<events::Model> for Event {
+    fn from(row: events::Model) -> Self {
+        Self {
+            id: row.id,
+            at: row.at,
+            // A kind this version does not know can only come from a newer one.
+            kind: EventKind::parse(&row.kind).unwrap_or(EventKind::AuthRejected),
+            key: row.key,
+            version: row.version,
+            scope: row.scope,
+            owner_id: row.owner_id,
+            repo_id: row.repo_id,
+            run_id: row.run_id,
+            job_id: row.job_id,
+            runner_id: row.runner_id,
+            bytes: row.bytes,
+            duration_ms: row.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventPage {
+    /// Newest first
+    items: Vec<Event>,
+    /// Pass as `cursor` for the next page; `null` after the last
+    next_cursor: Option<String>,
+}
+
+/// List events
+///
+/// The log of cache requests, newest first: restores (hit, partial, miss), saves, refusals.
+/// Events older than `EVENTS_RETENTION_DAYS` are pruned.
+#[utoipa::path(
+    get,
+    path = "/events",
+    tag = "Tenancy",
+    params(EventFilter),
+    responses((status = 200, body = EventPage)),
+)]
+pub(crate) async fn list_events(
+    State(state): State<AppState>,
+    Query(filter): Query<EventFilter>,
+) -> Result<Json<EventPage>, ApiError> {
+    let kind = match filter.kind.as_deref().filter(|kind| !kind.is_empty()) {
+        Some(raw) => Some(
+            EventKind::parse(raw)
+                .ok_or_else(|| ApiError::bad_request(format!("Unknown event kind {raw:?}")))?,
+        ),
+        None => None,
+    };
+    let cursor = match filter.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
+        Some(raw) => Some(
+            raw.parse::<i64>()
+                .map_err(|_error| ApiError::bad_request("Invalid cursor"))?,
+        ),
+        None => None,
+    };
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_EVENT_LIMIT)
+        .clamp(1, MAX_EVENT_LIMIT);
+
+    let mut query = events::Entity::find();
+    for (column, value) in [
+        (events::COLUMN.owner_id, &filter.owner_id),
+        (events::COLUMN.repo_id, &filter.repo_id),
+        (events::COLUMN.run_id, &filter.run_id),
+        (events::COLUMN.job_id, &filter.job_id),
+    ] {
+        if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+            query = query.filter(column.eq(value));
+        }
+    }
+    if let Some(kind) = kind {
+        query = query.filter(events::COLUMN.kind.eq(kind.as_str()));
+    }
+    if let Some(since) = filter.since {
+        query = query.filter(events::COLUMN.at.gte(since));
+    }
+    if let Some(cursor) = cursor {
+        query = query.filter(events::COLUMN.id.lt(cursor));
+    }
+
+    // What was recorded before this request is visible to it.
+    state.w3.events.flush().await;
+    let mut rows = query
+        .order_by_desc(events::COLUMN.id)
+        .limit(limit.saturating_add(1))
+        .all(&state.storage.db.pool)
+        .await?;
+    let has_more = u64::try_from(rows.len()).is_ok_and(|len| len > limit);
+    if has_more {
+        rows.pop();
+    }
+    let next_cursor = has_more
+        .then(|| rows.last().map(|row| row.id.to_string()))
+        .flatten();
+    Ok(Json(EventPage {
+        items: rows.into_iter().map(Event::from).collect(),
+        next_cursor,
+    }))
+}
