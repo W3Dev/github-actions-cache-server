@@ -27,7 +27,7 @@ volumes:
 
 `API_BASE_URL` is the URL your runners use to reach the server. Replace `cache-server.internal` with a hostname or IP every runner can reach. The defaults store payloads on the filesystem and metadata in SQLite, both under `/app/.data`. All options are on the [configuration](/configuration) page.
 
-The image is a single static binary on [distroless](https://github.com/GoogleContainerTools/distroless), about 29 MB. It has no shell, so health checks must probe `GET /health` over HTTP instead of running a command inside the container.
+The image is a single static binary on [distroless](https://github.com/GoogleContainerTools/distroless), about 29 MB. It has no shell, so health checks must probe `GET /health` over HTTP instead of running a command inside the container. `GET /health/ready` additionally checks the database and storage.
 
 ### Kubernetes with Helm
 

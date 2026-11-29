@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: 'Every environment variable of the self-hosted GitHub Actions cache server: API_BASE_URL, storage and database drivers, direct downloads, eviction, token validation, cleanup jobs and the management API.'
+description: 'Every environment variable of the self-hosted GitHub Actions cache server: API_BASE_URL, storage and database drivers, direct downloads, eviction, token validation, cleanup jobs, the management API, owner allowlist and event log.'
 ---
 
 Every variable is also a command-line flag of the same name in kebab case, e.g. `API_BASE_URL` is `--api-base-url`. A flag overrides its variable. Run the binary with `--help` to list them all. An empty variable counts as unset.
@@ -32,6 +32,10 @@ The server refuses to start on invalid configuration. A missing required value o
 | [`SKIP_TOKEN_VALIDATION`](#skip_token_validation) | `false` |
 | [`UNSAFE_ALLOW_DIRECT_DOWNLOADS_WITHOUT_TOKEN_VALIDATION`](#unsafe_allow_direct_downloads_without_token_validation) | `false` |
 | [`MANAGEMENT_API_KEY`](#management_api_key) | unset |
+| [`ALLOWED_OWNER_IDS`](#allowed_owner_ids) | unset |
+| [`REQUIRE_OWNER_ALLOWLIST`](#require_owner_allowlist) | `false` |
+| [`EVENTS_RETENTION_DAYS`](#events_retention_days) | `30` |
+| [`EVENT_QUEUE_CAPACITY`](#event_queue_capacity) | `10000` |
 
 ## Server
 
@@ -222,5 +226,47 @@ Allows `ENABLE_DIRECT_DOWNLOADS=true` together with `SKIP_TOKEN_VALIDATION=true`
 Set this to a random string to enable the management API. Unset or empty disables it. Docs can be found at `https://<your-cache-server-url>/management-api/_docs`.
 
 `DELETE /management-api/storage-locations/{id}` answers `409` while the storage location is being downloaded.
+
+## Tenancy, events and readiness
+
+These options belong to the W3 fork and are read from the environment only, not as flags. With none of them set, the server behaves like upstream.
+
+### `ALLOWED_OWNER_IDS`
+
+- Optional
+- Example: `174719341,98765`
+
+Comma-separated numeric organization ids, as in the runner token's `repository_owner_id` claim (`gh api orgs/<name>` shows it as `id`). Only enforced with [`REQUIRE_OWNER_ALLOWLIST`](#require_owner_allowlist). The ids are added to those stored through `PUT /management-api/allowed-owners`; they cannot be removed through the API. A value that is not a list of numbers fails startup.
+
+### `REQUIRE_OWNER_ALLOWLIST`
+
+- Default: `false`
+
+When `true`, a request whose token names an owner that is not allowed, or no owner, is answered `401` with `{"code":"unauthenticated","msg":"owner not allowed"}`, for lookups and saves alike. The allowed owners are the union of [`ALLOWED_OWNER_IDS`](#allowed_owner_ids) and the stored list. The stored list is read at startup and updated by this process, so a second replica on the same database picks up changes after a restart.
+
+### `EVENTS_RETENTION_DAYS`
+
+- Default: `30`
+
+Days of event history kept; the hourly cleanup deletes older events. `0` keeps them forever. Disabled by `DISABLE_CLEANUP_JOBS` like every cleanup task.
+
+### `EVENT_QUEUE_CAPACITY`
+
+- Default: `10000`
+
+Events wait in memory for a background writer that inserts them in batches of up to 200 rows or every 500 ms. A request never waits for the database to record an event. When the queue is full, new events are dropped (and logged), so a slow database costs history, not latency. A crash loses the events of its last half second.
+
+### Tenancy and event endpoints
+
+All need the `X-Api-Key` header ([`MANAGEMENT_API_KEY`](#management_api_key)) and are listed in the OpenAPI docs.
+
+- `GET /management-api/allowed-owners` returns `{"ownerIds":[...],"envOwnerIds":[...],"enforced":true}`. `PUT` with `{"ownerIds":["174719341"]}` replaces the stored list, takes effect at once and survives restarts.
+- `GET /management-api/events` lists events, newest first: `ownerId`, `repoId`, `runId`, `jobId`, `kind`, `since` (milliseconds since the Unix epoch), `limit` (1 to 500, default 100) and `cursor` (the `nextCursor` of the previous page). The response is `{"items":[...],"nextCursor":null}`. `kind` is one of `restore_hit` (exact key), `restore_partial` (found by a restore key or key prefix), `restore_miss`, `save` (finalized, with its size), `save_rejected` (no write scope, reservation conflict or unknown upload), `lookup_timeout` (reserved for a lookup deadline, not recorded yet) and `auth_rejected`. An item has `id`, `at`, `kind`, `key`, `version`, `scope`, `ownerId`, `repoId`, `runId`, `jobId`, `runnerId`, `bytes` and `durationMs`; those that do not apply are `null`. A restore names the matched key (the requested key on a miss); `durationMs` is the lookup time, or for a save the time from reservation to finalization. `ownerId`, `runId`, `jobId` and `runnerId` come from the token's `repository_owner_id`, `run_id`, `job_id` and `runner_id` claims. An `auth_rejected` event carries them only when the token's signature was valid.
+
+Entries and uploads record the saving token's owner (`ownerId`, also shown by the cache entry endpoints); entries saved before the upgrade have none until they are saved again.
+
+### `GET /health/ready`
+
+Answers `200 ready` when the database answers a query and storage can write, read back and delete an object, all within one second; otherwise `503`. Use it for alerts and load balancers. `GET /health` still only says the process is up.
 
 Driver-specific variables are on the [storage driver](/storage-drivers) and [database driver](/database-drivers) pages.
