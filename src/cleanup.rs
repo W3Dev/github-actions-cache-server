@@ -406,6 +406,7 @@ impl Cleanup {
         if !rules.is_empty() {
             let candidates = candidates(db).await?;
             let doomed = policies::plan(&candidates, &rules, now_ms());
+            let mut evicted = EvictionLog::default();
             for (candidate, reason) in doomed {
                 // Through the same guards as every other deletion: a location a reader or a
                 // Merge still uses is skipped now and judged again by the next run.
@@ -423,6 +424,7 @@ impl Cleanup {
                     bytes = candidate.size_bytes,
                     "retention policy deleted a cache entry"
                 );
+                evicted.add(reason, candidate.size_bytes);
                 summary.policy_deleted_entries = summary.policy_deleted_entries.saturating_add(1);
                 summary.deleted_locations = summary.deleted_locations.saturating_add(1);
                 match self
@@ -434,6 +436,9 @@ impl Cleanup {
                     Ok(reclaimed) => summary.reclaimed(reclaimed.objects, reclaimed.bytes),
                     Err(failure) => summary.failed(failures, failure),
                 }
+            }
+            if let Err(error) = evicted.record(&db.pool).await {
+                tracing::warn!(%error, "could not audit the policy evictions");
             }
         }
         // Policies shrink the cache first, so the global budget evicts only what is left over.
@@ -622,4 +627,38 @@ pub(crate) async fn reconcile_orphaned_storage(
         }
     }
     Ok(())
+}
+
+/// What one cleanup run evicted by policy, for a single audit row.
+#[derive(Debug, Default)]
+struct EvictionLog {
+    entries: u64,
+    bytes: u64,
+    by_reason: std::collections::BTreeMap<String, u64>,
+}
+
+impl EvictionLog {
+    fn add(&mut self, reason: policies::Reason, bytes: u64) {
+        self.entries = self.entries.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        let count = self.by_reason.entry(format!("{reason:?}")).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    async fn record(&self, connection: &impl sea_orm::ConnectionTrait) -> Result<()> {
+        if self.entries == 0 {
+            return Ok(());
+        }
+        crate::w3::audit::record(
+            connection,
+            "cleanup",
+            "policy_eviction",
+            &serde_json::json!({ "byReason": self.by_reason }),
+            crate::w3::audit::Deleted {
+                entries: self.entries,
+                bytes: self.bytes,
+            },
+        )
+        .await
+    }
 }

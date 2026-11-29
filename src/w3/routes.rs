@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use sea_orm::{EntityTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -20,7 +21,7 @@ use super::events::EventKind;
 use super::policies::{self, Policy};
 use super::usage::{self, GroupBy};
 use crate::routes::AppState;
-use crate::routes::management::{ApiError, Query};
+use crate::routes::management::{ApiError, Query, actor_header};
 
 /// An organization id, as a string or an integer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,16 +103,26 @@ pub(crate) async fn get_allowed_owners(State(state): State<AppState>) -> Json<Al
 )]
 pub(crate) async fn put_allowed_owners(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<AllowedOwners>, ApiError> {
     let update: AllowedOwnersUpdate = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?;
     let owner_ids: BTreeSet<String> = update.owner_ids.into_iter().map(|id| id.0).collect();
+    let filter = serde_json::json!({ "ownerIds": owner_ids });
     state
         .w3
         .owners
         .replace(&state.storage.db, owner_ids)
         .await?;
+    audit::record(
+        &state.storage.db.pool,
+        &audit::actor(actor_header(&headers)),
+        "put_allowed_owners",
+        &filter,
+        audit::Deleted::default(),
+    )
+    .await?;
     Ok(allowed_owners(&state))
 }
 
@@ -379,6 +390,7 @@ pub(crate) async fn get_policies(
 )]
 pub(crate) async fn put_policies(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<PoliciesView>, ApiError> {
     let update: PoliciesUpdate = serde_json::from_slice(&body)
@@ -397,6 +409,14 @@ pub(crate) async fn put_policies(
         .collect();
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
     policies::replace(&state.storage.db, &items).await?;
+    audit::record(
+        &state.storage.db.pool,
+        &audit::actor(actor_header(&headers)),
+        "put_policies",
+        &serde_json::to_value(policies_view(items.clone()).0).unwrap_or_default(),
+        audit::Deleted::default(),
+    )
+    .await?;
     Ok(policies_view(items))
 }
 
@@ -506,7 +526,7 @@ pub(crate) struct AuditQuery {
     limit: Option<u64>,
 }
 
-/// One management deletion.
+/// One audited management action.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AuditItem {
@@ -514,9 +534,13 @@ pub(crate) struct AuditItem {
     at: i64,
     /// The `x-actor` header, default `api`
     actor: String,
-    /// `delete_cache_entries`, `delete_cache_entry` or `delete_storage_location`
+    /// `delete_cache_entries`, `delete_cache_entry`, `delete_storage_location`, `put_policies`,
+    /// `put_allowed_owners`, or `policy_eviction` (one row per cleanup run that evicted entries
+    /// by policy, actor `cleanup`)
     action: String,
-    /// The filters given, as an object (`{"id": ...}` for a single entry)
+    /// The filters given, as an object (`{"id": ...}` for a single entry); the new list for
+    /// `put_*`; reasons and counts for `policy_eviction`. `{"truncated": true, ...}` if it was
+    /// too long to keep
     #[schema(value_type = Object)]
     filter: serde_json::Value,
     deleted_entries: i64,
@@ -531,7 +555,7 @@ pub(crate) struct AuditPage {
 
 /// Get audit log
 ///
-/// Management deletions, newest first.
+/// Management deletions and configuration changes, newest first.
 #[utoipa::path(
     get,
     path = "/audit",

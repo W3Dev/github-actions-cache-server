@@ -572,3 +572,80 @@ async fn size_accounting_counts_the_payload_once_while_parts_linger() {
         "total unchanged"
     );
 }
+
+async fn audit_rows(server: &TestServer) -> Vec<serde_json::Value> {
+    let page: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/management-api/audit", server.url))
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    page["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn configuration_changes_and_policy_evictions_are_audited() {
+    let server = TestServer::with(&management()).await;
+    let http = reqwest::Client::new();
+    let put = |path: &str, body: serde_json::Value| {
+        http.put(format!("{}/management-api/{path}", server.url))
+            .header("x-api-key", "secret")
+            .header("x-actor", "dashboard")
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        put("allowed-owners", json!({ "ownerIds": [OWNER] }))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        put("policies", json!({ "items": [{ "idleTtlDays": 7 }] }))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let old = seed(&server, Some(OWNER), &Seed::new("old", 10, 8 * DAY_MS)).await;
+    let fresh = seed(&server, Some(OWNER), &Seed::new("fresh", 10, DAY_MS)).await;
+    run_policies(&server).await;
+    assert!(!exists(&server, &old).await, "evicted");
+    assert!(exists(&server, &fresh).await, "kept");
+
+    let rows = audit_rows(&server).await;
+    let actions: Vec<_> = rows
+        .iter()
+        .map(|row| row["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        ["policy_eviction", "put_policies", "put_allowed_owners"],
+        "newest first"
+    );
+    assert_eq!(rows[0]["actor"], "cleanup", "the eviction summary");
+    assert_eq!(rows[0]["deletedEntries"], 1, "one entry");
+    assert_eq!(rows[0]["deletedBytes"], 10, "its bytes");
+    assert_eq!(rows[0]["filter"]["byReason"]["Idle"], 1, "and why");
+    assert_eq!(rows[1]["actor"], "dashboard", "the caller is named");
+    assert_eq!(rows[1]["filter"]["items"][0]["idleTtlDays"], 7, "new list");
+    assert_eq!(rows[2]["filter"]["ownerIds"][0], OWNER, "new owners");
+}
+
+#[tokio::test]
+async fn an_overlong_delete_filter_is_refused() {
+    let server = TestServer::with(&management()).await;
+    let response = reqwest::Client::new()
+        .delete(format!("{}/management-api/cache-entries", server.url))
+        .header("x-api-key", "secret")
+        .json(&json!({ "keyPrefix": "k".repeat(513) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "refused, not recorded cut short");
+    assert!(audit_rows(&server).await.is_empty(), "nothing was deleted");
+}

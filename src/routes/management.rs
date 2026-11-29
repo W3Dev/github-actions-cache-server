@@ -39,6 +39,8 @@ use crate::error::Failure;
 use crate::storage::{CacheEntryMatch, CacheQuery, LocationDeletion};
 use crate::w3::{audit, routes as w3, usage};
 
+/// GitHub limits cache keys to 512 characters.
+const MAX_FILTER_VALUE_CHARS: usize = 512;
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
 const ACTOR_HEADER: HeaderName = HeaderName::from_static("x-actor");
 
@@ -187,6 +189,27 @@ impl EntryFilter {
         ]
         .into_iter()
         .all(|value| given(value.as_ref()).is_none())
+    }
+
+    /// The first filter whose value exceeds what the audit log keeps; cache keys and scopes are
+    /// shorter than that anyway.
+    fn too_long(&self) -> Option<&'static str> {
+        [
+            ("key", &self.key),
+            ("version", &self.version),
+            ("scope", &self.scope),
+            ("repoId", &self.repo_id),
+            ("ownerId", &self.owner_id),
+            ("keyPrefix", &self.key_prefix),
+            ("scopePrefix", &self.scope_prefix),
+        ]
+        .into_iter()
+        .find(|(_, value)| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > MAX_FILTER_VALUE_CHARS)
+        })
+        .map(|(name, _)| name)
     }
 
     /// The filters that were given, for the audit log.
@@ -434,7 +457,7 @@ async fn delete_cache_entry(
     Ok(())
 }
 
-fn actor_header(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn actor_header(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(ACTOR_HEADER)?;
     value.to_str().ok()
 }
@@ -473,6 +496,11 @@ async fn delete_cache_entries(
         return Err(ApiError::bad_request(
             "No filter given; pass at least one filter, or all=true to delete every entry",
         ));
+    }
+    if let Some(long) = filter.too_long() {
+        return Err(ApiError::bad_request(format!(
+            "The {long} filter is longer than {MAX_FILTER_VALUE_CHARS} characters"
+        )));
     }
     let actor = audit::actor(actor_header(&headers));
     let condition = filter.condition();
