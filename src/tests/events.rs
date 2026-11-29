@@ -148,15 +148,12 @@ async fn refusals_are_logged() {
     );
 
     let refusals = events_of(&server, &[("kind", "auth_rejected")]).await;
-    let [anonymous, owner] = &**refusals["items"].as_array().unwrap() else {
-        panic!("two refusals");
+    let [owner] = &**refusals["items"].as_array().unwrap() else {
+        panic!("one refusal: the anonymous one is not logged");
     };
     assert_eq!(owner["ownerId"], "42", "a verified token is attributed");
     assert_eq!(owner["runId"], "9", "to its run");
     assert_eq!(owner["repoId"], "123", "and repository");
-    assert_eq!(anonymous["ownerId"], json!(null), "an invalid token is not");
-    assert_eq!(anonymous["repoId"], json!(null), "attributed at all");
-    assert_eq!(anonymous["key"], json!(null), "no key");
 }
 
 #[tokio::test]
@@ -390,6 +387,51 @@ async fn is_unready_when_storage_cannot_be_written() {
         .await
         .unwrap();
     assert_eq!(health.status(), 200, "the process is still up");
+}
+
+#[tokio::test]
+async fn readiness_is_probed_once_per_interval() {
+    if super::harness::storage_driver() != "filesystem" {
+        return; // breaking object storage needs a service to take down
+    }
+    let server = TestServer::start().await;
+    let url = format!("{}/health/ready", server.url);
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 200, "ready");
+    let root = std::path::PathBuf::from(server.var("STORAGE_FILESYSTEM_PATH").unwrap());
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"not a directory").unwrap();
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        200,
+        "the answer just given is reused, not probed again"
+    );
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        503,
+        "a later request probes again"
+    );
+}
+
+#[tokio::test]
+async fn repeated_refusals_of_a_job_are_logged_once() {
+    let server = TestServer::with(&[
+        ("MANAGEMENT_API_KEY", "secret"),
+        ("REQUIRE_OWNER_ALLOWLIST", "true"),
+        ("ALLOWED_OWNER_IDS", OWNER),
+    ])
+    .await;
+    let outsider = server.client_with(&json!({
+        "repository_owner_id": "42", "run_id": "9", "job_id": "10",
+    }));
+    let anonymous = server.client().with_token("not-a-token");
+    for _ in 0..5 {
+        assert_eq!(outsider.restore_status("k").await, 401, "owner refused");
+        assert_eq!(anonymous.restore_status("k").await, 401, "garbage refused");
+    }
+    server.state.w3.events.flush().await;
+    let page = events_of(&server, &[("kind", "auth_rejected")]).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1, "one per job");
 }
 
 #[tokio::test]

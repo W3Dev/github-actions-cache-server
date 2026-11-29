@@ -93,11 +93,13 @@ impl Rejection {
         })
     }
 
-    fn event(&self) -> NewEvent {
-        self.context.as_ref().map_or_else(
-            || NewEvent::new(EventKind::AuthRejected),
-            |context| context.event(EventKind::AuthRejected),
-        )
+    /// The event to log, only for a refusal of a verified token. A request with a missing or
+    /// invalid token is anonymous: logging it would let anything that can reach the port fill
+    /// the table.
+    fn event(&self) -> Option<NewEvent> {
+        self.context
+            .as_ref()
+            .map(|context| context.event(EventKind::AuthRejected))
     }
 }
 
@@ -120,7 +122,9 @@ impl AppState {
                 }
             });
         outcome.map_err(|rejection| {
-            self.w3.events.record(rejection.event());
+            if let Some(event) = rejection.event() {
+                self.w3.rejections.record(&self.w3.events, event);
+            }
             rejection.reason
         })
     }

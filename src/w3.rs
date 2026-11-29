@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub(crate) use self::auth::{Rejection, TokenContext};
 pub(crate) use self::config::W3Config;
-pub(crate) use self::events::{EventKind, EventRecorder, NewEvent};
+pub(crate) use self::events::{EventKind, EventRecorder, NewEvent, RejectionLog};
 pub(crate) use self::owners::Owners;
 use crate::db::Db;
 use crate::error::Result;
@@ -28,6 +28,10 @@ use crate::error::Result;
 pub(crate) struct W3 {
     pub(crate) owners: Owners,
     pub(crate) events: EventRecorder,
+    /// Throttles the events of refused requests.
+    pub(crate) rejections: RejectionLog,
+    /// The cached answer of `/health/ready`.
+    pub(crate) readiness: health::Readiness,
     /// See `LOOKUP_DEADLINE_MS`.
     pub(crate) lookup_deadline: Option<std::time::Duration>,
 }
@@ -37,6 +41,8 @@ impl W3 {
         Ok(Arc::new(Self {
             owners: Owners::load(config, db).await?,
             events: EventRecorder::spawn(db.clone(), config.event_queue_capacity),
+            rejections: RejectionLog::default(),
+            readiness: health::Readiness::default(),
             lookup_deadline: config.lookup_deadline,
         }))
     }

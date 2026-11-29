@@ -27,11 +27,13 @@ fn only_verified_rejections_carry_an_identity() {
     let context = TokenContext::from_claims(Some(&json!("7")), Some("1"), None, None, None);
     let known = Rejection::known(Unauthorized("owner not allowed"), context);
     assert_eq!(
-        known.event().owner_id.as_deref(),
+        known.event().unwrap().owner_id.as_deref(),
         Some("7"),
         "owner is attributed"
     );
     let unknown = Rejection::unknown(Unauthorized("Invalid token"));
-    assert_eq!(unknown.event().owner_id, None, "nothing is attributed");
-    assert_eq!(unknown.event().kind, EventKind::AuthRejected, "kind");
+    assert!(
+        unknown.event().is_none(),
+        "an anonymous refusal is not logged"
+    );
 }

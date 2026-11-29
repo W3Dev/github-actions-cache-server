@@ -267,5 +267,46 @@ pub(crate) async fn prune(db: &Db, cutoff: i64) -> crate::error::Result<u64> {
         .rows_affected)
 }
 
+/// Logs refusals of verified tokens at most once per job and minute, so a job retrying a
+/// refused request in a loop cannot fill the table.
+#[derive(Debug, Default)]
+pub(crate) struct RejectionLog {
+    seen: std::sync::Mutex<std::collections::HashMap<[Option<String>; 4], Instant>>,
+}
+
+const REJECTION_INTERVAL: Duration = Duration::from_secs(60);
+/// Past this many distinct jobs within an interval, the memory is reset rather than grown.
+const REJECTION_JOBS: usize = 10_000;
+
+impl RejectionLog {
+    pub(crate) fn record(&self, recorder: &EventRecorder, event: NewEvent) {
+        let identity = [
+            event.owner_id.clone(),
+            event.repo_id.clone(),
+            event.run_id.clone(),
+            event.job_id.clone(),
+        ];
+        let now = Instant::now();
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.len() >= REJECTION_JOBS {
+            seen.retain(|_, at| now.duration_since(*at) < REJECTION_INTERVAL);
+            if seen.len() >= REJECTION_JOBS {
+                return;
+            }
+        }
+        if let Some(at) = seen.get(&identity)
+            && now.duration_since(*at) < REJECTION_INTERVAL
+        {
+            return;
+        }
+        seen.insert(identity, now);
+        drop(seen);
+        recorder.record(event);
+    }
+}
+
 #[cfg(test)]
 mod tests;

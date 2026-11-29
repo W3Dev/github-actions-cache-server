@@ -68,18 +68,47 @@ async fn probe_storage(adapter: &Adapter) -> Result<()> {
     deleted.map(|_deleted| ())
 }
 
+/// How long an answer is reused. Every runner container polls this unauthenticated endpoint,
+/// and each probe writes to storage, so probing per request would let callers multiply the load.
+const CACHE_FOR: Duration = Duration::from_secs(2);
+
+/// The latest answer. The lock is held while probing, so concurrent requests wait for one probe
+/// and share its answer.
+#[derive(Debug, Default)]
+pub(crate) struct Readiness {
+    latest: tokio::sync::Mutex<Option<(tokio::time::Instant, bool)>>,
+}
+
+impl Readiness {
+    async fn check(&self, state: &AppState) -> bool {
+        let mut latest = self.latest.lock().await;
+        if let Some((at, ready)) = *latest
+            && at.elapsed() < CACHE_FOR
+        {
+            return ready;
+        }
+        let ready = match tokio::time::timeout(DEADLINE, probe(state)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "not ready");
+                false
+            }
+            Err(_elapsed) => {
+                tracing::warn!("not ready: probe took over {DEADLINE:?}");
+                false
+            }
+        };
+        *latest = Some((tokio::time::Instant::now(), ready));
+        ready
+    }
+}
+
 /// `GET /health/ready`: 200 `ready` once the database answers and storage can write and read,
-/// otherwise 503. `/health` only says the process is up.
+/// otherwise 503. The answer is reused for two seconds. `/health` only says the process is up.
 pub(crate) async fn ready(State(state): State<AppState>) -> (StatusCode, &'static str) {
-    match tokio::time::timeout(DEADLINE, probe(&state)).await {
-        Ok(Ok(())) => (StatusCode::OK, "ready"),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "not ready");
-            (StatusCode::SERVICE_UNAVAILABLE, "not ready")
-        }
-        Err(_elapsed) => {
-            tracing::warn!("not ready: probe took over {DEADLINE:?}");
-            (StatusCode::SERVICE_UNAVAILABLE, "not ready")
-        }
+    if state.w3.readiness.check(&state).await {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
     }
 }
