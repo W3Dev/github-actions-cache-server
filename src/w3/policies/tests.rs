@@ -98,6 +98,8 @@ fn keep_newest_groups_by_key_family() {
         keyed("mac-new", "deps-macOS-abc123def", 4 * HOUR_MS),
         keyed("mac-old", "deps-macOS-111222333", 5 * HOUR_MS),
         keyed("other", "tools-1", 6 * HOUR_MS),
+        keyed("node18", "deps-node-18", 7 * HOUR_MS),
+        keyed("node20", "deps-node-20", 8 * HOUR_MS),
     ];
     let policies = [Policy {
         keep_newest_per_version: Some(1),
@@ -135,6 +137,15 @@ fn key_families_strip_run_specific_tails() {
         ("a-12345678-deadbeef", "a"),
         ("go-mod--abc123def", "go-mod-"),
         ("-abc123def", ""),
+        ("deps-node-18", "deps-node-18"),
+        ("deps-node-20", "deps-node-20"),
+        ("cache-3-11", "cache-3-11"),
+        ("deps-ubuntu-20-04", "deps-ubuntu-20-04"),
+        ("deps-ubuntu-22-04-46235780074", "deps-ubuntu-22-04"),
+        ("deps-ubuntu-22-04-46235780074-2", "deps-ubuntu-22-04"),
+        ("tools-1", "tools-1"),
+        ("a-123456", "a-123456"),
+        ("a-123456789", "a"),
     ] {
         assert_eq!(key_family(key), family, "{key}");
     }

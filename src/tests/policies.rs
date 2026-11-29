@@ -281,7 +281,10 @@ async fn age_and_count_policies_delete_through_the_storage_guards() {
 async fn keep_newest_and_size_caps_evict_least_recently_used() {
     let server = TestServer::with(&management()).await;
     let mut kept = Vec::new();
-    for (index, key) in ["n-1", "n-2", "n-3", "n-4"].into_iter().enumerate() {
+    for (index, key) in ["n-abcdef01", "n-abcdef02", "n-abcdef03", "n-abcdef04"]
+        .into_iter()
+        .enumerate()
+    {
         let age = i64::try_from(index).unwrap().saturating_add(1) * HOUR_MS;
         kept.push(seed(&server, Some(OWNER), &Seed::new(key, 10, age)).await);
     }
