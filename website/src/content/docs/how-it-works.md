@@ -72,8 +72,12 @@ Each job runs once at startup, then once per period. [`DISABLE_CLEANUP_JOBS`](/c
 | Period | Job |
 | --- | --- |
 | 5 minutes | Delete uploads without activity for over a minute |
-| 10 minutes | Delete parts of merged entries, and storage locations without an entry |
+| 10 minutes | Delete parts of merged entries, storage locations without an entry, and entries the [retention policies](/configuration#policies) rule out |
 | 1 hour | Reset stalled merges and expired leases |
 | 24 hours | Delete entries older than [`CACHE_CLEANUP_OLDER_THAN_DAYS`](/configuration#cache_cleanup_older_than_days), and orphaned storage |
 
 Capacity-based eviction runs after every finalized upload when [`CACHE_MAX_SIZE_BYTES`](/configuration#cache_max_size_bytes) or [`CACHE_FILESYSTEM_MAX_USAGE_PERCENT`](/configuration#cache_filesystem_max_usage_percent) is exceeded, least recently used first.
+
+## Disk accounting
+
+An entry's size is recorded once, when its upload is finalized, as the sum of its parts. That is what [`CACHE_MAX_SIZE_BYTES`](/configuration#cache_max_size_bytes), the `stored_bytes` metric and the policy size caps count. A merge writes a second object of the same size next to the parts and does not change the recorded size, so accounting never counts the payload twice. On disk (or in the bucket) an entry occupies twice its size from the merge until the parts are deleted: the merge happens on the first full download (or right after the upload with [`EAGER_MERGE`](/configuration#eager_merge)), and the 10 minute parts task then removes the parts, so in the worst case about ten minutes plus the merge. An entry that is never downloaded keeps only its parts. With filesystem usage as the budget (no `CACHE_MAX_SIZE_BYTES`), the real volume usage is measured, and includes that temporary second copy.

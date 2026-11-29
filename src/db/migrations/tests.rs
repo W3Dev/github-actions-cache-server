@@ -29,16 +29,21 @@ async fn has_kysely_table(db: &Db) -> bool {
 #[tokio::test]
 async fn adopts_a_v9_10_database_with_its_data() {
     let (_dir, db) = sqlite(include_str!("../testdata/kysely-v9.sql")).await;
-    let before = cache_entries::Entity::find().all(&db.pool).await.unwrap();
+    let before = entry_ids(&db).await;
 
     assert!(!migrate(&db).await.unwrap(), "storage is kept");
     assert!(!migrate(&db).await.unwrap(), "a second run changes nothing");
 
     assert_eq!(before.len(), 2, "the fixture holds two entries");
-    assert_eq!(
-        cache_entries::Entity::find().all(&db.pool).await.unwrap(),
-        before,
-        "cache entries are kept"
+    assert_eq!(entry_ids(&db).await, before, "cache entries are kept");
+    let after = cache_entries::Entity::find().all(&db.pool).await.unwrap();
+    assert!(
+        after.iter().all(|entry| entry.owner_id.is_none()),
+        "entries from before have no owner"
+    );
+    assert!(
+        after.iter().all(|entry| !entry.saved_from_default_branch),
+        "entries from before are not known to come from the default branch"
     );
     assert!(!has_kysely_table(&db).await, "Kysely's bookkeeping is gone");
 }
@@ -99,7 +104,32 @@ async fn v9_database(applied: &[&str]) -> (tempfile::TempDir, Db) {
     }
     let location = harness::unmerged_location("1");
     harness::insert_location(&db, &location).await;
-    harness::insert_entry(&db, &harness::entry("saved", &location.id, 1)).await;
+    // Written by hand: the entity has columns this schema doesn't have yet.
+    db.pool
+        .execute(
+            Query::insert()
+                .into_table("cache_entries")
+                .columns([
+                    "id",
+                    "key",
+                    "version",
+                    "scope",
+                    "repoId",
+                    "updatedAt",
+                    "locationId",
+                ])
+                .values_panic([
+                    "entry-1".into(),
+                    "saved".into(),
+                    "v1".into(),
+                    "refs/heads/main".into(),
+                    "123".into(),
+                    1_i64.into(),
+                    location.id.as_str().into(),
+                ]),
+        )
+        .await
+        .unwrap();
     (dir, db)
 }
 
@@ -121,6 +151,22 @@ async fn recreates_a_half_applied_baseline_on_every_database() {
     assert_eq!(entry_count(&db).await, 0, "the schema is complete");
 }
 
+/// The ids of the entries, readable before the owner column exists.
+async fn entry_ids(db: &Db) -> Vec<String> {
+    db.pool
+        .query_all(
+            Query::select()
+                .column("id")
+                .from("cache_entries")
+                .order_by("id", Order::Asc),
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("", "id").unwrap())
+        .collect()
+}
+
 async fn entry_count(db: &Db) -> usize {
     cache_entries::Entity::find()
         .all(&db.pool)
@@ -138,6 +184,14 @@ async fn takes_over_v9_databases_on_every_database() {
         1,
         "a v9.10 database keeps its data"
     );
+    let owners: Vec<_> = cache_entries::Entity::find()
+        .all(&current.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.owner_id)
+        .collect();
+    assert_eq!(owners, [None], "existing entries have no owner");
 
     // Dropping has to respect foreign keys.
     let (_older_dir, older) = v9_database(&V9_MIGRATIONS[..1]).await;

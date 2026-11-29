@@ -4,8 +4,13 @@
 mod cache_protocol;
 mod cleanup;
 mod downloads;
+mod events;
 pub(crate) mod harness;
 mod management;
+mod org_sharing;
 mod passthrough;
+mod policies;
 mod reservations;
 mod storage_backends;
+mod tenancy;
+mod usage;

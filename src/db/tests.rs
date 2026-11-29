@@ -61,6 +61,8 @@ fn hashes_reservations_like_json_stringify() {
         version: version.to_owned(),
         scope: scope.to_owned(),
         repo_id: repo_id.to_owned(),
+        owner_id: None,
+        saved_from_default_branch: false,
     };
     // Expected values from Node: sha256(JSON.stringify([key, version, scope, repoId])).
     assert_eq!(

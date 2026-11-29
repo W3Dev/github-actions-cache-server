@@ -12,6 +12,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod twirp;
+mod w3;
 
 use std::io::IsTerminal as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -30,6 +31,7 @@ use crate::metrics::Metrics;
 use crate::routes::{AppState, router};
 use crate::scope::TokenVerifier;
 use crate::storage::{Adapter, Storage};
+use crate::w3::W3;
 
 /// musl's allocator serializes on a global lock and is slow at the sizes request buffers churn
 /// through; the image is a static musl binary.
@@ -54,7 +56,9 @@ async fn build_state(config: Config, adapter: Adapter) -> Result<AppState> {
         adapter.clear().await?;
     }
     let storage = Arc::new(Storage::new(db, adapter, Arc::clone(&config)).await?);
+    let w3 = W3::new(&config.w3, &storage.db).await?;
     Ok(AppState {
+        w3,
         verifier: Arc::new(TokenVerifier::new(&config)?),
         metrics: Arc::new(Metrics::new()?),
         cleanup: Arc::new(Cleanup::new(Arc::clone(&storage), &config)),
@@ -108,6 +112,7 @@ async fn serve(config: Config) -> Result<()> {
     };
     state.cleanup.spawn_schedules();
     let storage = Arc::clone(&state.storage);
+    let w3 = Arc::clone(&state.w3);
     tracing::info!(address = %listener.local_addr()?, "listening");
     let listener = StalledClientListener { listener, timeout };
     axum::serve(listener, router(state))
@@ -115,6 +120,7 @@ async fn serve(config: Config) -> Result<()> {
         .await?;
     tracing::info!("waiting for ongoing merges");
     storage.wait_for_ongoing_merges().await;
+    w3.events.flush().await;
     Ok(())
 }
 

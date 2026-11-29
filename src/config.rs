@@ -58,6 +58,8 @@ pub(crate) struct Config {
     pub(crate) management_api_key: Option<String>,
     pub(crate) storage: StorageConfig,
     pub(crate) db: DbConfig,
+    /// The fork's additions.
+    pub(crate) w3: crate::w3::W3Config,
 }
 
 /// A percentage greater than 0 and at most 100.
@@ -609,6 +611,7 @@ impl Config {
             management_api_key: given.management_api_key,
             storage,
             db,
+            w3: crate::w3::W3Config::from_set(&set)?,
         })
     }
 }

@@ -1,14 +1,14 @@
 //! HTTP routes and the state they share.
 
 mod cache;
-mod management;
+pub(crate) mod management;
 mod passthrough;
 mod transfer;
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{any, put};
+use axum::routing::{any, get, put};
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::cleanup::Cleanup;
@@ -17,6 +17,7 @@ use crate::http::log_requests;
 use crate::metrics::Metrics;
 use crate::scope::TokenVerifier;
 use crate::storage::Storage;
+use crate::w3::W3;
 
 /// Everything a request handler can reach.
 #[derive(Debug, Clone)]
@@ -27,6 +28,7 @@ pub(crate) struct AppState {
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) cleanup: Arc<Cleanup>,
     pub(crate) http: reqwest::Client,
+    pub(crate) w3: Arc<W3>,
 }
 
 /// axum's default body limit, which the handlers had before twirp-rs.
@@ -37,6 +39,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/", any(|| async { "OK" }))
         .route("/health", any(|| async { "healthy" }))
+        .route("/health/ready", get(crate::w3::health::ready))
         .route("/metrics", any(cache::metrics))
         .route(
             "/devstoreaccount1/upload/{upload_id}",

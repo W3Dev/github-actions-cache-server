@@ -135,3 +135,60 @@ async fn skips_merges_beyond_the_cap() {
         "a freed slot takes the next merge"
     );
 }
+
+mod unused_lease {
+    use std::time::Duration;
+
+    use super::super::*;
+    use crate::db::storage_reader_leases;
+    use crate::tests::harness::{
+        TestServer, eventually, insert_entry, insert_location, unmerged_location,
+    };
+
+    async fn lease_count(db: &Db) -> usize {
+        storage_reader_leases::Entity::find()
+            .all(&db.pool)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn leased(server: &TestServer) -> UnusedLease {
+        let location = unmerged_location("lease-folder");
+        insert_location(server.db(), &location).await;
+        insert_entry(
+            server.db(),
+            &crate::tests::harness::entry("k", &location.id, 1),
+        )
+        .await;
+        let lease_id = create_reader_lease(
+            &server.db().pool,
+            &location.id,
+            ReaderLeaseScope::Storage,
+            deadline(Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        UnusedLease {
+            db: server.db().clone(),
+            lease_id: Some(lease_id),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_lease_is_released() {
+        let server = TestServer::start().await;
+        let lease = leased(&server).await;
+        assert_eq!(lease_count(server.db()).await, 1, "the lease exists");
+        drop(lease);
+        eventually(|| async { lease_count(server.db()).await == 0 }).await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_whose_url_was_handed_out_stays() {
+        let server = TestServer::start().await;
+        leased(&server).await.keep();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(lease_count(server.db()).await, 1, "kept until it expires");
+    }
+}

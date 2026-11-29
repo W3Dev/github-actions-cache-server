@@ -6,6 +6,10 @@
 
 mod baseline;
 mod upload_capabilities;
+mod w3_audit;
+mod w3_org_sharing;
+mod w3_policies;
+mod w3_tenancy;
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Order, Query, Table};
@@ -24,6 +28,10 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(baseline::Migration),
             Box::new(upload_capabilities::Migration),
+            Box::new(w3_tenancy::Migration),
+            Box::new(w3_policies::Migration),
+            Box::new(w3_audit::Migration),
+            Box::new(w3_org_sharing::Migration),
         ]
     }
 }

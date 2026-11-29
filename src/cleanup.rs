@@ -23,6 +23,7 @@ use crate::storage::{
     LocationDeletion, Storage, claim_parts_deletion_if_unread, delete_storage_location_if_unread,
     no_active_reader_lease, parts_folder,
 };
+use crate::w3::policies;
 
 const PAGE_SIZE: u8 = 10;
 const MINUTE_MS: i64 = 60 * 1000;
@@ -42,6 +43,10 @@ pub(crate) enum Task {
     StorageLocations,
     /// Reset stalled merges and purge expired leases.
     Merges,
+    /// Delete events older than `EVENTS_RETENTION_DAYS`.
+    Events,
+    /// Enforce the retention policies of `/management-api/policies`, then the global budget.
+    Policies,
 }
 
 impl Task {
@@ -53,6 +58,8 @@ impl Task {
             Self::Parts => "cleanup:parts",
             Self::StorageLocations => "cleanup:storage-locations",
             Self::Merges => "cleanup:merges",
+            Self::Events => "cleanup:events",
+            Self::Policies => "cleanup:policies",
         }
     }
 }
@@ -62,9 +69,9 @@ const SCHEDULES: [(Duration, &[Task]); 4] = [
     (Duration::from_mins(5), &[Task::Uploads]),
     (
         Duration::from_mins(10),
-        &[Task::Parts, Task::StorageLocations],
+        &[Task::Parts, Task::StorageLocations, Task::Policies],
     ),
-    (Duration::from_hours(1), &[Task::Merges]),
+    (Duration::from_hours(1), &[Task::Merges, Task::Events]),
     (
         Duration::from_hours(24),
         &[Task::CacheEntries, Task::OrphanedStorage],
@@ -81,6 +88,9 @@ pub(crate) struct CleanupSummary {
     pub(crate) deleted_folders: u64,
     pub(crate) deleted_objects: u64,
     pub(crate) deleted_bytes: u64,
+    pub(crate) deleted_events: u64,
+    /// Entries deleted by a retention policy.
+    pub(crate) policy_deleted_entries: u64,
     pub(crate) inspected_folders: u64,
     pub(crate) authorized_folders: u64,
     pub(crate) grace_period_folders: u64,
@@ -123,6 +133,8 @@ pub(crate) struct Cleanup {
     disabled: bool,
     retention: Option<Duration>,
     orphan_grace_period: Duration,
+    /// `None` keeps events forever.
+    events_retention: Option<Duration>,
     running: Mutex<HashSet<Task>>,
 }
 
@@ -133,6 +145,9 @@ impl Cleanup {
             disabled: config.disable_cleanup_jobs,
             retention: config.cache_retention,
             orphan_grace_period: config.orphaned_storage_grace_period,
+            events_retention: Some(config.w3.events_retention_days)
+                .filter(|days| *days != 0)
+                .map(|days| Duration::from_hours(u64::from(days).saturating_mul(24))),
             running: Mutex::new(HashSet::new()),
         }
     }
@@ -154,7 +169,9 @@ impl Cleanup {
         };
         let started = Instant::now();
         let mut summary = CleanupSummary {
-            skipped: self.disabled || (task == Task::CacheEntries && self.retention.is_none()),
+            skipped: self.disabled
+                || (task == Task::CacheEntries && self.retention.is_none())
+                || (task == Task::Events && self.events_retention.is_none()),
             ..CleanupSummary::default()
         };
         let mut failures = Vec::new();
@@ -177,6 +194,8 @@ impl Cleanup {
                 Task::Parts => self.parts(&mut summary, &mut failures).await,
                 Task::StorageLocations => self.storage_locations(&mut summary, &mut failures).await,
                 Task::Merges => self.merges(&mut summary).await,
+                Task::Events => self.events(&mut summary).await,
+                Task::Policies => self.policies(&mut summary, &mut failures).await,
             }
         };
         drop(running);
@@ -376,6 +395,70 @@ impl Cleanup {
         }
     }
 
+    /// Deletes the entries the retention policies rule out, then applies the global budget.
+    async fn policies(
+        &self,
+        summary: &mut CleanupSummary,
+        failures: &mut Vec<Failure>,
+    ) -> Result<()> {
+        let db = &self.storage.db;
+        let rules = policies::load(db).await?;
+        if !rules.is_empty() {
+            let candidates = candidates(db).await?;
+            let doomed = policies::plan(&candidates, &rules, now_ms());
+            let mut evicted = EvictionLog::default();
+            for (candidate, reason) in doomed {
+                // Through the same guards as every other deletion: a location a reader or a
+                // Merge still uses is skipped now and judged again by the next run.
+                let tx = db.pool.begin().await?;
+                let deletion =
+                    delete_storage_location_if_unread(&tx, &candidate.location_id).await?;
+                tx.commit().await?;
+                if deletion != LocationDeletion::Deleted {
+                    continue;
+                }
+                tracing::info!(
+                    ?reason,
+                    repo_id = candidate.repo_id,
+                    scope = candidate.scope,
+                    bytes = candidate.size_bytes,
+                    "retention policy deleted a cache entry"
+                );
+                evicted.add(reason, candidate.size_bytes);
+                summary.policy_deleted_entries = summary.policy_deleted_entries.saturating_add(1);
+                summary.deleted_locations = summary.deleted_locations.saturating_add(1);
+                match self
+                    .storage
+                    .adapter
+                    .delete_folder(&candidate.folder_name)
+                    .await
+                {
+                    Ok(reclaimed) => summary.reclaimed(reclaimed.objects, reclaimed.bytes),
+                    Err(failure) => summary.failed(failures, failure),
+                }
+            }
+            if let Err(error) = evicted.record(&db.pool).await {
+                tracing::warn!(%error, "could not audit the policy evictions");
+            }
+        }
+        // Policies shrink the cache first, so the global budget evicts only what is left over.
+        if let Err(error) = self.storage.enforce_storage_budget().await {
+            summary.failed(failures, error);
+        }
+        Ok(())
+    }
+
+    async fn events(&self, summary: &mut CleanupSummary) -> Result<()> {
+        // Runs only with a retention period; without one the run is marked skipped.
+        let Some(retention) = self.events_retention else {
+            return Ok(());
+        };
+        let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = now_ms().saturating_sub(retention_ms);
+        summary.deleted_events = crate::w3::events::prune(&self.storage.db, cutoff).await?;
+        Ok(())
+    }
+
     async fn merges(&self, summary: &mut CleanupSummary) -> Result<()> {
         let db = &self.storage.db;
         let now = now_ms();
@@ -417,6 +500,65 @@ impl Cleanup {
             .await?;
         Ok(())
     }
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct CandidateRow {
+    location_id: String,
+    folder_name: String,
+    owner_id: Option<String>,
+    repo_id: String,
+    key: String,
+    scope: String,
+    version: String,
+    size_bytes: Option<i64>,
+    updated_at: i64,
+    last_downloaded_at: Option<i64>,
+}
+
+/// Every cache entry with its location, as the policies see it.
+async fn candidates(db: &crate::db::Db) -> Result<Vec<policies::Candidate>> {
+    use sea_orm::QuerySelect as _;
+    let rows = cache_entries::Entity::find()
+        .select_only()
+        .column_as(storage_locations::Column::Id, "location_id")
+        .column_as(storage_locations::Column::FolderName, "folder_name")
+        .column_as(cache_entries::Column::OwnerId, "owner_id")
+        .column_as(cache_entries::Column::RepoId, "repo_id")
+        .column_as(cache_entries::Column::Key, "key")
+        .column_as(cache_entries::Column::Scope, "scope")
+        .column_as(cache_entries::Column::Version, "version")
+        .column_as(storage_locations::Column::SizeBytes, "size_bytes")
+        .column_as(cache_entries::Column::UpdatedAt, "updated_at")
+        .column_as(
+            storage_locations::Column::LastDownloadedAt,
+            "last_downloaded_at",
+        )
+        .inner_join(storage_locations::Entity)
+        .into_model::<CandidateRow>()
+        .all(&db.pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| policies::Candidate {
+            location_id: row.location_id,
+            folder_name: row.folder_name,
+            owner_id: row.owner_id,
+            repo_id: row.repo_id,
+            key: row.key,
+            scope: row.scope,
+            version: row.version,
+            size_bytes: row
+                .size_bytes
+                .and_then(|size| u64::try_from(size).ok())
+                .unwrap_or(0),
+            updated_at: row.updated_at,
+            last_used_at: Ord::max(
+                row.last_downloaded_at.unwrap_or(row.updated_at),
+                row.updated_at,
+            ),
+        })
+        .collect())
 }
 
 /// A page of the ids and folder names of the locations `query` selects.
@@ -488,4 +630,38 @@ pub(crate) async fn reconcile_orphaned_storage(
         }
     }
     Ok(())
+}
+
+/// What one cleanup run evicted by policy, for a single audit row.
+#[derive(Debug, Default)]
+struct EvictionLog {
+    entries: u64,
+    bytes: u64,
+    by_reason: std::collections::BTreeMap<String, u64>,
+}
+
+impl EvictionLog {
+    fn add(&mut self, reason: policies::Reason, bytes: u64) {
+        self.entries = self.entries.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        let count = self.by_reason.entry(format!("{reason:?}")).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    async fn record(&self, connection: &impl sea_orm::ConnectionTrait) -> Result<()> {
+        if self.entries == 0 {
+            return Ok(());
+        }
+        crate::w3::audit::record(
+            connection,
+            "cleanup",
+            "policy_eviction",
+            &serde_json::json!({ "byReason": self.by_reason }),
+            crate::w3::audit::Deleted {
+                entries: self.entries,
+                bytes: self.bytes,
+            },
+        )
+        .await
+    }
 }

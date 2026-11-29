@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _, future, stream};
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{CaseStatement, Expr, ExprTrait as _, Func};
 use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait, EntityTrait as _, IntoActiveModel as _,
@@ -64,6 +64,18 @@ pub(crate) struct CacheQuery {
     pub(crate) version: String,
     pub(crate) scopes: Vec<String>,
     pub(crate) repo_id: String,
+    /// Set when the requesting repository may also restore from other repositories of its
+    /// organization, once its own entries miss.
+    pub(crate) org: Option<OrgLookup>,
+}
+
+/// Which entries of other repositories a restore may fall back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrgLookup {
+    /// The requesting organization; entries of any other, or of none, are never served.
+    pub(crate) owner_id: String,
+    /// Only entries saved from the default branch, else any.
+    pub(crate) default_branch_only: bool,
 }
 
 /// How a cache entry matched a [`CacheQuery`].
@@ -88,6 +100,10 @@ pub(crate) struct CacheEntryMatch {
 pub(crate) struct DownloadUrlMatch {
     pub(crate) download_url: String,
     pub(crate) entry: CacheEntry,
+    /// Size of the payload, when recorded.
+    pub(crate) size_bytes: Option<i64>,
+    /// The entry belongs to another repository of the organization.
+    pub(crate) org_shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +147,9 @@ pub(crate) struct Storage {
     /// One permit per Merge this process may run at once. Each Merge holds storage connections
     /// and buffers for its whole duration; unbounded, a burst of first restores exhausts them.
     merge_slots: Arc<Semaphore>,
+    /// Time every lookup waits after matching, to hold one open in tests.
+    #[cfg(test)]
+    pub(crate) lookup_delay: std::sync::Mutex<std::time::Duration>,
 }
 
 /// Where a folder keeps its Parts.
@@ -249,6 +268,38 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// A direct-download Storage Reader Lease whose URL has not been handed out yet. Dropped before
+/// [`UnusedLease::keep`] (the lookup was cancelled at its deadline, or failed), it releases the
+/// lease instead of leaving it to expire, so an abandoned lookup holds nothing.
+struct UnusedLease {
+    db: Db,
+    lease_id: Option<String>,
+}
+
+impl UnusedLease {
+    fn keep(mut self) {
+        self.lease_id = None;
+    }
+}
+
+impl Drop for UnusedLease {
+    fn drop(&mut self) {
+        let Some(lease_id) = self.lease_id.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.db.clone();
+        // A lease that is not released only delays cleanup until it expires.
+        drop(runtime.spawn(async move {
+            if let Err(error) = release_reader_lease(&db, &lease_id).await {
+                tracing::warn!(%error, lease_id, "failed to release unused Storage Reader Lease");
+            }
+        }));
+    }
+}
+
 /// Sends a chunk unless the receiving side is gone; returns whether it is still listening.
 async fn feed(sender: Option<&mpsc::Sender<io::Result<Bytes>>>, chunk: Bytes) -> bool {
     match sender {
@@ -333,9 +384,22 @@ impl Storage {
             merge_slots: Arc::new(Semaphore::new(config.max_concurrent_merges)),
             config,
             merges: TaskTracker::new(),
+            #[cfg(test)]
+            lookup_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
         };
         storage.reconcile_storage_location_sizes().await?;
         Ok(storage)
+    }
+
+    #[cfg(test)]
+    async fn lookup_gate(&self) {
+        let delay = *self
+            .lookup_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Waits for background merges, e.g. before shutting down.
@@ -671,6 +735,7 @@ impl Storage {
             version: Set(identity.version.clone()),
             scope: Set(identity.scope.clone()),
             repo_id: Set(identity.repo_id.clone()),
+            owner_id: Set(identity.owner_id.clone()),
             reservation_hash: Set(Some(identity.reservation_hash())),
             capability_hash: Set(Some(capability_hash(&capability))),
             ..Default::default()
@@ -687,7 +752,19 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete_upload(&self, identity: &EntryIdentity) -> Result<Option<Upload>> {
+        Ok(self
+            .complete_upload_sized(identity)
+            .await?
+            .map(|(upload, _size_bytes)| upload))
+    }
+
+    /// Completes an upload and returns it with the bytes of its payload.
+    pub(crate) async fn complete_upload_sized(
+        &self,
+        identity: &EntryIdentity,
+    ) -> Result<Option<(Upload, i64)>> {
         let upload = uploads::Entity::find()
             .filter(
                 uploads::COLUMN
@@ -727,6 +804,7 @@ impl Storage {
         let size_bytes = parts
             .values()
             .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
+        let size_bytes = i64::try_from(size_bytes).unwrap_or(i64::MAX);
         let location = StorageLocation {
             id: uuid::Uuid::new_v4().to_string(),
             folder_name: upload.folder_name.clone(),
@@ -735,7 +813,7 @@ impl Storage {
             merged_at: None,
             parts_deleted_at: None,
             last_downloaded_at: None,
-            size_bytes: Some(i64::try_from(size_bytes).unwrap_or(i64::MAX)),
+            size_bytes: Some(size_bytes),
         };
 
         self.promote_upload(identity, &upload, &location).await?;
@@ -753,7 +831,7 @@ impl Storage {
                 tracing::warn!(%error, "Eager Merge failed to start after upload completion");
             }
         }
-        Ok(Some(upload))
+        Ok(Some((upload, size_bytes)))
     }
 
     /// Turns a completed upload into a storage location and points the cache entry at it.
@@ -778,6 +856,12 @@ impl Storage {
         let entry = cache_entries::ActiveModel {
             updated_at: Set(now_ms()),
             location_id: Set(location.id.clone()),
+            saved_from_default_branch: Set(identity.saved_from_default_branch),
+            // A save by a token that names no owner keeps the one an earlier save recorded.
+            owner_id: identity
+                .owner_id
+                .clone()
+                .map_or(NotSet, |owner_id| Set(Some(owner_id))),
             ..Default::default()
         };
         if let Some(id) = existing {
@@ -1063,20 +1147,102 @@ impl Storage {
         }))
     }
 
+    /// The fallback of a restore that missed in its own repository: the newest entry of another
+    /// repository of the same organization, an exact key before a prefix for the primary key and
+    /// then each restore key. Entries without an owner never match.
+    async fn match_org_entry(
+        &self,
+        query: &CacheQuery,
+        org: &OrgLookup,
+    ) -> Result<Option<CacheEntryMatch>> {
+        let keys: Vec<&str> = std::iter::once(query.primary_key.as_str())
+            .chain(query.restore_keys.iter().map(String::as_str))
+            .collect();
+        let prefix = |key: &str| self.db.dialect.starts_with(cache_entries::Column::Key, key);
+        // Every (key, exact) candidate in the order matching tries them.
+        let candidates = || {
+            keys.iter()
+                .enumerate()
+                .flat_map(|(index, &key)| [(index, key, true), (index, key, false)])
+        };
+        let rank = candidates().enumerate().fold(
+            CaseStatement::new(),
+            |rank, (position, (_, key, exact))| {
+                let condition = if exact {
+                    cache_entries::COLUMN.key.eq(key)
+                } else {
+                    prefix(key)
+                };
+                rank.case(condition, i64::try_from(position).unwrap_or(i64::MAX))
+            },
+        );
+        let mut found = cache_entries::Entity::find()
+            .filter(cache_entries::COLUMN.owner_id.eq(org.owner_id.as_str()))
+            .filter(cache_entries::COLUMN.repo_id.ne(query.repo_id.as_str()))
+            .filter(cache_entries::COLUMN.version.eq(query.version.as_str()));
+        if org.default_branch_only {
+            found = found.filter(cache_entries::COLUMN.saved_from_default_branch.eq(true));
+        }
+        let best = found
+            .filter(
+                keys.iter()
+                    .fold(Condition::any(), |any, key| any.add(prefix(key))),
+            )
+            .expr_as(rank.finally(i64::MAX), "matchRank")
+            .order_by_asc(Expr::col("matchRank"))
+            .order_by_desc(cache_entries::COLUMN.saved_from_default_branch)
+            .order_by_desc(cache_entries::COLUMN.updated_at)
+            .into_model::<RankedEntry>()
+            .one(&self.db.reads)
+            .await?;
+        let Some((best, (index, _, exact))) = best.and_then(|best| {
+            let candidate = usize::try_from(best.match_rank)
+                .ok()
+                .and_then(|position| candidates().nth(position))?;
+            Some((best, candidate))
+        }) else {
+            return Ok(None);
+        };
+        let match_type = match (index == 0, exact) {
+            (true, true) => MatchType::ExactPrimary,
+            (true, false) => MatchType::PrefixedPrimary,
+            (false, true) => MatchType::ExactRestore,
+            (false, false) => MatchType::PrefixedRestore,
+        };
+        Ok(Some(CacheEntryMatch {
+            entry: best.entry,
+            match_type,
+        }))
+    }
+
     /// Matches a cache entry and hands out a URL to download it from.
     ///
     /// Returning a download URL is a promise the data exists: the client commits to downloading
     /// and can't walk a later 404 back to a cache miss (`BuildKit` hard-fails the build). So
     /// storage is validated before handing out a URL: a Dangling Cache Entry is self-healed and
     /// matching retried, so a valid candidate under another restore key still wins.
+    ///
+    /// Safe to drop at any await point (the `LOOKUP_DEADLINE_MS` deadline does): each database
+    /// change is one transaction, which rolls back when dropped, and the one lease the lookup can
+    /// create is released by [`UnusedLease`] unless the URL was signed.
     pub(crate) async fn cache_entry_with_download_url(
         &self,
         query: &CacheQuery,
     ) -> Result<Option<DownloadUrlMatch>> {
         for _attempt in 0..MAX_DANGLING_PURGE_ATTEMPTS {
-            let Some(matched) = self.match_cache_entry(query).await? else {
+            let mut org_shared = false;
+            let mut matched = self.match_cache_entry(query).await?;
+            if matched.is_none()
+                && let Some(org) = &query.org
+            {
+                matched = self.match_org_entry(query, org).await?;
+                org_shared = matched.is_some();
+            }
+            let Some(matched) = matched else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            self.lookup_gate().await;
             let entry = matched.entry;
             let location = storage_locations::Entity::find_by_id(entry.location_id.as_str())
                 .one(&self.db.reads)
@@ -1107,6 +1273,8 @@ impl Storage {
                 return Ok(Some(DownloadUrlMatch {
                     download_url: default_url,
                     entry,
+                    size_bytes: location.size_bytes,
+                    org_shared,
                 }));
             };
 
@@ -1121,8 +1289,15 @@ impl Storage {
                 .await?
                 .ok_or_else(|| Failure::msg("Storage location not found"))?;
             let whole = whole_object(&current);
+            let mut unused_lease = None;
             if let Some((_, scope)) = &whole {
-                create_reader_lease(&tx, &current.id, *scope, expires_at).await?;
+                let lease_id = create_reader_lease(&tx, &current.id, *scope, expires_at).await?;
+                // Armed before the commit: if this future is dropped there, the release is a
+                // no-op on a lease that was rolled back, and releases one that was not.
+                unused_lease = Some(UnusedLease {
+                    db: self.db.clone(),
+                    lease_id: Some(lease_id),
+                });
                 record_download(&tx, &current.id).await?;
             }
             tx.commit().await?;
@@ -1132,9 +1307,14 @@ impl Storage {
                 Some((object, _)) => store.create_download_url(&object, url_ttl).await?,
                 None => default_url,
             };
+            if let Some(lease) = unused_lease {
+                lease.keep();
+            }
             return Ok(Some(DownloadUrlMatch {
                 download_url,
                 entry,
+                size_bytes: location.size_bytes,
+                org_shared,
             }));
         }
         tracing::warn!("exhausted Dangling Cache Entry purge attempts; returning cache miss");
