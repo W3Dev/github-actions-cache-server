@@ -6,6 +6,7 @@
 
 mod baseline;
 mod upload_capabilities;
+mod w3_audit;
 mod w3_policies;
 mod w3_tenancy;
 
@@ -28,6 +29,7 @@ impl MigratorTrait for Migrator {
             Box::new(upload_capabilities::Migration),
             Box::new(w3_tenancy::Migration),
             Box::new(w3_policies::Migration),
+            Box::new(w3_audit::Migration),
         ]
     }
 }

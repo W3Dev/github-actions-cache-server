@@ -13,10 +13,12 @@ use sea_orm::{EntityTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect a
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use super::audit;
 use super::config::is_owner_id;
 use super::entities::events;
 use super::events::EventKind;
 use super::policies::{self, Policy};
+use super::usage::{self, GroupBy};
 use crate::routes::AppState;
 use crate::routes::management::{ApiError, Query};
 
@@ -396,4 +398,163 @@ pub(crate) async fn put_policies(
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
     policies::replace(&state.storage.db, &items).await?;
     Ok(policies_view(items))
+}
+
+/// How `GET /usage` groups.
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum UsageGroupBy {
+    #[default]
+    Owner,
+    Repo,
+    Scope,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(crate) struct UsageQuery {
+    /// `owner` (default), `repo` (per owner and repository) or `scope` (per owner, repository
+    /// and scope)
+    #[param(value_type = Option<UsageGroupBy>)]
+    #[serde(default)]
+    group_by: UsageGroupBy,
+    /// Only entries of this organization
+    owner_id: Option<String>,
+    /// Only entries of this repository
+    repo_id: Option<String>,
+}
+
+/// One group of the usage report.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UsageItem {
+    /// `null` for entries saved before owners were recorded
+    owner_id: Option<String>,
+    /// Present when grouping by `repo` or `scope`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo_id: Option<String>,
+    /// Present when grouping by `scope`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    entries: u64,
+    /// Recorded payload bytes; entries sharing a storage location each count its size
+    bytes: u64,
+    /// Latest download of the group's data, else latest save; milliseconds since the Unix epoch
+    last_accessed_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UsageReport {
+    /// Largest first
+    items: Vec<UsageItem>,
+    /// Sum of `bytes` over `items`
+    total_bytes: u64,
+}
+
+/// Get usage
+///
+/// Entries, bytes and last access per owner, repository or scope, optionally for one owner or
+/// repository. Bytes are the sizes recorded at upload, not the disk used, which temporarily
+/// doubles while an entry's parts and merged object coexist.
+#[utoipa::path(
+    get,
+    path = "/usage",
+    tag = "Tenancy",
+    params(UsageQuery),
+    responses((status = 200, body = UsageReport)),
+)]
+pub(crate) async fn get_usage(
+    State(state): State<AppState>,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<UsageReport>, ApiError> {
+    let group_by = match query.group_by {
+        UsageGroupBy::Owner => GroupBy::Owner,
+        UsageGroupBy::Repo => GroupBy::Repo,
+        UsageGroupBy::Scope => GroupBy::Scope,
+    };
+    let groups = usage::usage(
+        &state.storage.db.pool,
+        group_by,
+        query.owner_id.as_deref().filter(|id| !id.is_empty()),
+        query.repo_id.as_deref().filter(|id| !id.is_empty()),
+    )
+    .await?;
+    let total_bytes = groups.iter().map(|group| group.bytes).sum();
+    Ok(Json(UsageReport {
+        items: groups
+            .into_iter()
+            .map(|group| UsageItem {
+                owner_id: group.owner_id,
+                repo_id: group.repo_id,
+                scope: group.scope,
+                entries: group.entries,
+                bytes: group.bytes,
+                last_accessed_at: group.last_accessed_at,
+            })
+            .collect(),
+        total_bytes,
+    }))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(crate) struct AuditQuery {
+    /// Number of rows, 1 to 500 (default 100); larger values are capped
+    limit: Option<u64>,
+}
+
+/// One management deletion.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AuditItem {
+    /// Milliseconds since the Unix epoch
+    at: i64,
+    /// The `x-actor` header, default `api`
+    actor: String,
+    /// `delete_cache_entries`, `delete_cache_entry` or `delete_storage_location`
+    action: String,
+    /// The filters given, as an object (`{"id": ...}` for a single entry)
+    #[schema(value_type = Object)]
+    filter: serde_json::Value,
+    deleted_entries: i64,
+    deleted_bytes: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct AuditPage {
+    /// Newest first
+    items: Vec<AuditItem>,
+}
+
+/// Get audit log
+///
+/// Management deletions, newest first.
+#[utoipa::path(
+    get,
+    path = "/audit",
+    tag = "Tenancy",
+    params(AuditQuery),
+    responses((status = 200, body = AuditPage)),
+)]
+pub(crate) async fn list_audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let rows = audit::list(&state.storage.db, query.limit.unwrap_or(100).clamp(1, 500)).await?;
+    Ok(Json(AuditPage {
+        items: rows
+            .into_iter()
+            .map(|row| AuditItem {
+                at: row.at,
+                actor: row.actor,
+                action: row.action,
+                filter: serde_json::from_str(&row.filter).unwrap_or(serde_json::Value::Null),
+                deleted_entries: row.deleted_entries,
+                deleted_bytes: row.deleted_bytes,
+            })
+            .collect(),
+    }))
 }

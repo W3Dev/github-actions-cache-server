@@ -71,3 +71,26 @@ pub(crate) mod policies {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub(crate) mod audit {
+    use sea_orm::entity::prelude::*;
+
+    /// One management deletion: who asked, with which filter, and what it removed.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_audit", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key)]
+        pub(crate) id: i64,
+        /// Milliseconds since the Unix epoch.
+        pub(crate) at: i64,
+        pub(crate) actor: String,
+        pub(crate) action: String,
+        /// The filter as JSON text.
+        pub(crate) filter: String,
+        pub(crate) deleted_entries: i64,
+        pub(crate) deleted_bytes: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

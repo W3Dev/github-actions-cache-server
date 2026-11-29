@@ -3,6 +3,7 @@
 //! Kept in one module tree, apart from upstream's, so that rebasing onto a new upstream release
 //! only touches the few call sites that hook into it.
 
+pub(crate) mod audit;
 mod auth;
 mod config;
 pub(crate) mod entities;
@@ -11,6 +12,7 @@ pub(crate) mod health;
 mod owners;
 pub(crate) mod policies;
 pub(crate) mod routes;
+pub(crate) mod usage;
 
 use std::sync::Arc;
 

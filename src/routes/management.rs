@@ -8,13 +8,15 @@ use std::num::NonZeroU32;
 
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, StatusCode};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use sea_orm::sea_query::{ExprTrait as _, Func};
 use sea_orm::{
-    Condition, EntityTrait as _, PaginatorTrait as _, QueryFilter as _, QuerySelect as _,
+    ColumnTrait as _, Condition, EntityTrait as _, PaginatorTrait as _, QueryFilter as _,
+    QueryOrder as _, QuerySelect as _, TransactionTrait as _,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -33,9 +35,10 @@ use crate::config::Config;
 use crate::db::{CacheEntry, StorageLocation, cache_entries, storage_locations};
 use crate::error::Failure;
 use crate::storage::{CacheEntryMatch, CacheQuery, LocationDeletion};
-use crate::w3::routes as w3;
+use crate::w3::{audit, routes as w3, usage};
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
+const ACTOR_HEADER: HeaderName = HeaderName::from_static("x-actor");
 
 /// An error in the shape of the original oRPC API: `{ defined, code, status, message }`.
 #[derive(Debug, Serialize)]
@@ -148,16 +151,88 @@ struct EntryFilter {
     /// Filter by exact repository id
     #[serde(default, deserialize_with = "present")]
     repo_id: Option<String>,
+    /// Filter by exact owner (organization) id; entries saved before owners were recorded have
+    /// none and never match
+    #[serde(default, deserialize_with = "present")]
+    owner_id: Option<String>,
+    /// Filter by cache key prefix (case-sensitive)
+    #[serde(default, deserialize_with = "present")]
+    key_prefix: Option<String>,
+    /// Filter by cache scope prefix (case-sensitive)
+    #[serde(default, deserialize_with = "present")]
+    scope_prefix: Option<String>,
+    /// Deletion only: allow an empty filter set, which deletes every entry
+    #[serde(default)]
+    all: bool,
+}
+
+/// A non-empty filter value.
+fn given(value: Option<&String>) -> Option<&str> {
+    value.map(String::as_str).filter(|value| !value.is_empty())
 }
 
 impl EntryFilter {
+    /// Whether no filter narrows the match.
+    fn is_empty(&self) -> bool {
+        [
+            &self.key,
+            &self.version,
+            &self.scope,
+            &self.repo_id,
+            &self.owner_id,
+            &self.key_prefix,
+            &self.scope_prefix,
+        ]
+        .into_iter()
+        .all(|value| given(value.as_ref()).is_none())
+    }
+
+    /// The filters that were given, for the audit log.
+    fn audit(&self) -> serde_json::Value {
+        let mut filter = serde_json::Map::new();
+        for (name, value) in [
+            ("key", &self.key),
+            ("version", &self.version),
+            ("scope", &self.scope),
+            ("repoId", &self.repo_id),
+            ("ownerId", &self.owner_id),
+            ("keyPrefix", &self.key_prefix),
+            ("scopePrefix", &self.scope_prefix),
+        ] {
+            if let Some(value) = given(value.as_ref()) {
+                filter.insert(name.to_owned(), value.into());
+            }
+        }
+        if self.all {
+            filter.insert("all".to_owned(), true.into());
+        }
+        filter.into()
+    }
+
     /// Every given filter must match; an empty filter matches everything.
     fn condition(&self) -> Condition {
+        let prefixes = [
+            (cache_entries::Column::Key, &self.key_prefix),
+            (cache_entries::Column::Scope, &self.scope_prefix),
+        ]
+        .into_iter()
+        .filter_map(|(column, value)| given(value.as_ref()).map(|value| (column, value)))
+        .fold(Condition::all(), |condition, (column, prefix)| {
+            // `SUBSTR` compares exactly where `LIKE` may ignore case, and needs no escaping.
+            condition.add(
+                Func::cust("SUBSTR")
+                    .arg(column.into_expr())
+                    .arg(1)
+                    .arg(i32::try_from(prefix.chars().count()).unwrap_or(i32::MAX))
+                    .eq(prefix),
+            )
+        });
         [
-            (cache_entries::COLUMN.key, &self.key),
-            (cache_entries::COLUMN.version, &self.version),
-            (cache_entries::COLUMN.scope, &self.scope),
-            (cache_entries::COLUMN.repo_id, &self.repo_id),
+            (cache_entries::Column::Key, &self.key),
+            (cache_entries::Column::Version, &self.version),
+            (cache_entries::Column::Scope, &self.scope),
+            (cache_entries::Column::RepoId, &self.repo_id),
+            (cache_entries::Column::OwnerId, &self.owner_id),
         ]
         .into_iter()
         .filter_map(|(column, value)| {
@@ -166,7 +241,7 @@ impl EntryFilter {
                 .filter(|value| !value.is_empty())
                 .map(|value| (column, value))
         })
-        .fold(Condition::all(), |condition, (column, value)| {
+        .fold(prefixes, |condition, (column, value)| {
             condition.add(column.eq(value))
         })
     }
@@ -292,8 +367,8 @@ async fn match_cache_entry(
 
 /// List cache entries
 ///
-/// Retrieve a paginated list of cache entries, optionally filtered by key, version, scope and
-/// repository.
+/// Retrieve a paginated list of cache entries, optionally filtered by key, version, scope,
+/// repository and owner, in a stable order (newest first, then by id).
 #[utoipa::path(
     get,
     path = "/cache-entries",
@@ -310,8 +385,11 @@ async fn list_cache_entries(
     let page = u64::from(pagination.page.get());
     let db = &state.storage.db.pool;
     let entries = cache_entries::Entity::find().filter(filter.condition());
+    // A total order, so that pages neither repeat nor skip entries.
     let items = entries
         .clone()
+        .order_by_desc(cache_entries::COLUMN.updated_at)
+        .order_by_asc(cache_entries::COLUMN.id)
         .limit(items_per_page)
         .offset(page.saturating_sub(1).saturating_mul(items_per_page))
         .all(db)
@@ -331,18 +409,39 @@ async fn list_cache_entries(
 )]
 async fn delete_cache_entry(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<(), ApiError> {
-    cache_entries::Entity::delete_by_id(id)
-        .exec(&state.storage.db.pool)
+    let actor = audit::actor(actor_header(&headers));
+    let tx = state.storage.db.pool.begin().await?;
+    let (entries, bytes) =
+        usage::matching(&tx, cache_entries::Column::Id.eq(id.as_str()).into()).await?;
+    cache_entries::Entity::delete_by_id(id.as_str())
+        .exec(&tx)
         .await?;
+    audit::record(
+        &tx,
+        &actor,
+        "delete_cache_entry",
+        &serde_json::json!({ "id": id }),
+        audit::Deleted { entries, bytes },
+    )
+    .await?;
+    tx.commit().await?;
     state.cleanup.trigger(Task::StorageLocations);
     Ok(())
 }
 
+fn actor_header(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(ACTOR_HEADER)?;
+    value.to_str().ok()
+}
+
 /// Delete cache entries
 ///
-/// Delete multiple cache entries matching the given filters. Triggers cleanup of unreferenced
+/// Delete multiple cache entries matching the given filters (all of them must match). An empty
+/// filter set is rejected with 400 unless `all` is true. Writes an audit row (see
+/// `GET /audit`) naming the `x-actor` header, default `api`. Triggers cleanup of unreferenced
 /// storage locations.
 #[utoipa::path(
     delete,
@@ -350,13 +449,17 @@ async fn delete_cache_entry(
     tag = "Cache Entries",
     params(EntryFilter),
     request_body(content = EntryFilter, description = "The filters, also accepted as query"),
-    responses((status = 200)),
+    responses(
+        (status = 200, body = DeletedEntries),
+        (status = 400, description = "No filter and `all` is not true"),
+    ),
 )]
 async fn delete_cache_entries(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<EntryFilter>,
     body: axum::body::Bytes,
-) -> Result<(), ApiError> {
+) -> Result<Json<DeletedEntries>, ApiError> {
     // Read whatever the Content-Type.
     let filter = if body.is_empty() {
         query
@@ -364,12 +467,44 @@ async fn delete_cache_entries(
         serde_json::from_slice(&body)
             .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?
     };
-    cache_entries::Entity::delete_many()
-        .filter(filter.condition())
-        .exec(&state.storage.db.pool)
-        .await?;
+    if filter.is_empty() && !filter.all {
+        return Err(ApiError::bad_request(
+            "No filter given; pass at least one filter, or all=true to delete every entry",
+        ));
+    }
+    let actor = audit::actor(actor_header(&headers));
+    let condition = filter.condition();
+    let tx = state.storage.db.pool.begin().await?;
+    let (_, bytes) = usage::matching(&tx, condition.clone()).await?;
+    let entries = cache_entries::Entity::delete_many()
+        .filter(condition)
+        .exec(&tx)
+        .await?
+        .rows_affected;
+    audit::record(
+        &tx,
+        &actor,
+        "delete_cache_entries",
+        &filter.audit(),
+        audit::Deleted { entries, bytes },
+    )
+    .await?;
+    tx.commit().await?;
     state.cleanup.trigger(Task::StorageLocations);
-    Ok(())
+    Ok(Json(DeletedEntries {
+        deleted_entries: entries,
+        deleted_bytes: bytes,
+    }))
+}
+
+/// What a bulk deletion removed.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DeletedEntries {
+    deleted_entries: u64,
+    /// Recorded payload bytes of the deleted entries; the data itself is removed by the storage
+    /// cleanup shortly after
+    deleted_bytes: u64,
 }
 
 /// Get storage location
@@ -410,10 +545,22 @@ async fn get_storage_location(
 )]
 async fn delete_storage_location(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<(), ApiError> {
     match state.storage.delete_storage_location(&id).await? {
-        LocationDeletion::Deleted | LocationDeletion::Missing => Ok(()),
+        LocationDeletion::Deleted => {
+            audit::record(
+                &state.storage.db.pool,
+                &audit::actor(actor_header(&headers)),
+                "delete_storage_location",
+                &serde_json::json!({ "id": id }),
+                audit::Deleted::default(),
+            )
+            .await?;
+            Ok(())
+        }
+        LocationDeletion::Missing => Ok(()),
         LocationDeletion::InUse => Err(ApiError {
             defined: true,
             ..ApiError::new(
@@ -443,6 +590,8 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(w3::get_allowed_owners, w3::put_allowed_owners))
         .routes(routes!(w3::list_events))
         .routes(routes!(w3::get_policies, w3::put_policies))
+        .routes(routes!(w3::get_usage))
+        .routes(routes!(w3::list_audit))
         .split_for_parts();
     openapi.info = InfoBuilder::new()
         .title("Cache Server Management API")
