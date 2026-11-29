@@ -258,13 +258,53 @@ async fn write(db: &Db, batch: &mut Vec<events::ActiveModel>) {
     }
 }
 
+/// Rows one prune statement deletes; a backlog of millions would otherwise hold SQLite's single
+/// writer (and a transaction's locks elsewhere) for the whole delete.
+const PRUNE_CHUNK_ROWS: u64 = 5000;
+/// Pause between prune statements, so the event writer and requests get the database.
+const PRUNE_PAUSE: Duration = Duration::from_millis(20);
+
 /// Deletes events recorded before `cutoff`, returning how many.
 pub(crate) async fn prune(db: &Db, cutoff: i64) -> crate::error::Result<u64> {
-    Ok(events::Entity::delete_many()
-        .filter(events::COLUMN.at.lt(cutoff))
-        .exec(&db.pool)
-        .await?
-        .rows_affected)
+    prune_chunked(db, cutoff, PRUNE_CHUNK_ROWS, PRUNE_PAUSE).await
+}
+
+/// [`prune`] with `chunk` rows per statement and `pause` between statements.
+pub(crate) async fn prune_chunked(
+    db: &Db,
+    cutoff: i64,
+    chunk: u64,
+    pause: Duration,
+) -> crate::error::Result<u64> {
+    use sea_orm::{QueryOrder as _, QuerySelect as _};
+    let mut deleted = 0_u64;
+    loop {
+        // The newest id of the oldest `chunk` ids: everything up to it is deleted in one go.
+        let ids: Vec<i64> = events::Entity::find()
+            .select_only()
+            .column(events::Column::Id)
+            .filter(events::COLUMN.at.lt(cutoff))
+            .order_by_asc(events::COLUMN.id)
+            .limit(chunk)
+            .into_tuple()
+            .all(&db.pool)
+            .await?;
+        let Some(&last) = ids.last() else {
+            return Ok(deleted);
+        };
+        deleted = deleted.saturating_add(
+            events::Entity::delete_many()
+                .filter(events::COLUMN.at.lt(cutoff))
+                .filter(events::COLUMN.id.lte(last))
+                .exec(&db.pool)
+                .await?
+                .rows_affected,
+        );
+        if u64::try_from(ids.len()).is_ok_and(|len| len < chunk) {
+            return Ok(deleted);
+        }
+        tokio::time::sleep(pause).await;
+    }
 }
 
 /// Logs refusals of verified tokens at most once per job and minute, so a job retrying a

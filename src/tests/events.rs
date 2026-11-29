@@ -443,3 +443,30 @@ async fn is_unready_when_the_database_is_gone() {
         .unwrap();
     assert_eq!(response.status(), 503, "the database does not answer");
 }
+
+#[tokio::test]
+async fn pruning_in_chunks_deletes_every_old_event_and_only_those() {
+    let server = TestServer::start().await;
+    let rows = (0..25_i64).map(|index| events::ActiveModel {
+        id: NotSet,
+        at: Set(if index % 5 == 4 { 1_000 } else { index }),
+        kind: Set("restore_miss".to_owned()),
+        ..Default::default()
+    });
+    events::Entity::insert_many(rows)
+        .exec_without_returning(&server.db().pool)
+        .await
+        .unwrap();
+    // 20 of 25 rows are before the cutoff: seven statements of three rows or fewer.
+    let deleted = crate::w3::events::prune_chunked(server.db(), 100, 3, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 20, "every event before the cutoff");
+    let left = events::Entity::find().all(&server.db().pool).await.unwrap();
+    assert_eq!(left.len(), 5, "the recent ones stay");
+    assert!(left.iter().all(|row| row.at == 1_000), "only those");
+    let again = crate::w3::events::prune_chunked(server.db(), 100, 3, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "nothing is left to prune");
+}
