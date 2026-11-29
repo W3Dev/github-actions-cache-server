@@ -508,6 +508,7 @@ struct CandidateRow {
     folder_name: String,
     owner_id: Option<String>,
     repo_id: String,
+    key: String,
     scope: String,
     version: String,
     size_bytes: Option<i64>,
@@ -524,6 +525,7 @@ async fn candidates(db: &crate::db::Db) -> Result<Vec<policies::Candidate>> {
         .column_as(storage_locations::Column::FolderName, "folder_name")
         .column_as(cache_entries::Column::OwnerId, "owner_id")
         .column_as(cache_entries::Column::RepoId, "repo_id")
+        .column_as(cache_entries::Column::Key, "key")
         .column_as(cache_entries::Column::Scope, "scope")
         .column_as(cache_entries::Column::Version, "version")
         .column_as(storage_locations::Column::SizeBytes, "size_bytes")
@@ -543,6 +545,7 @@ async fn candidates(db: &crate::db::Db) -> Result<Vec<policies::Candidate>> {
             folder_name: row.folder_name,
             owner_id: row.owner_id,
             repo_id: row.repo_id,
+            key: row.key,
             scope: row.scope,
             version: row.version,
             size_bytes: row

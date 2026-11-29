@@ -8,6 +8,7 @@ fn candidate(id: &str, repo: &str, scope: &str, size: u64, age_ms: i64) -> Candi
         folder_name: format!("folder-{id}"),
         owner_id: Some("7".to_owned()),
         repo_id: repo.to_owned(),
+        key: "deps".to_owned(),
         scope: scope.to_owned(),
         version: "v1".to_owned(),
         size_bytes: size,
@@ -81,6 +82,62 @@ fn keep_newest_is_per_repo_scope_and_version() {
     let doomed = plan(&candidates, &policies, NOW);
     assert_eq!(ids(&doomed), ["c"], "only the third newest goes");
     assert_eq!(doomed[0].1, Reason::KeepNewest);
+}
+
+#[test]
+fn keep_newest_groups_by_key_family() {
+    let keyed = |id: &str, key: &str, age: i64| {
+        let mut candidate = candidate(id, "1", "refs/heads/main", 1, age);
+        candidate.key = key.to_owned();
+        candidate
+    };
+    let candidates = [
+        keyed("linux-new", "deps-Linux-abc123def", HOUR_MS),
+        keyed("linux-mid", "deps-Linux-0123456789ab", 2 * HOUR_MS),
+        keyed("linux-old", "deps-Linux-fedcba98", 3 * HOUR_MS),
+        keyed("mac-new", "deps-macOS-abc123def", 4 * HOUR_MS),
+        keyed("mac-old", "deps-macOS-111222333", 5 * HOUR_MS),
+        keyed("other", "tools-1", 6 * HOUR_MS),
+    ];
+    let policies = [Policy {
+        keep_newest_per_version: Some(1),
+        ..Policy::default()
+    }];
+    let doomed = plan(&candidates, &policies, NOW);
+    assert_eq!(
+        ids(&doomed),
+        ["linux-mid", "linux-old", "mac-old"],
+        "the newest of each family stays, in every family"
+    );
+}
+
+#[test]
+fn key_families_strip_run_specific_tails() {
+    for (key, family) in [
+        (
+            "pnpm-cache-Linux-x64-123baa0095a0f3d1c5b7e9a2",
+            "pnpm-cache-Linux-x64",
+        ),
+        ("deps-ubuntu-abc123def", "deps-ubuntu"),
+        ("zr-canary-46235780074-1", "zr-canary"),
+        ("cache-9f8b7c6d-1a2b-4c3d-8e4f-0123456789ab", "cache"),
+        (
+            "build-Linux-9f8b7c6d-1a2b-4c3d-8e4f-0123456789ab-7",
+            "build-Linux",
+        ),
+        ("npm-Linux-x64", "npm-Linux-x64"),
+        ("node-v20-Linux", "node-v20-Linux"),
+        ("short-abcde", "short-abcde"),
+        ("hash-abcdef", "hash"),
+        ("plain", "plain"),
+        ("", ""),
+        ("12345678", "12345678"),
+        ("a-12345678-deadbeef", "a"),
+        ("go-mod--abc123def", "go-mod-"),
+        ("-abc123def", ""),
+    ] {
+        assert_eq!(key_family(key), family, "{key}");
+    }
 }
 
 #[test]

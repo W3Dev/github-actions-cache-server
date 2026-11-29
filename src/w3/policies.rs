@@ -129,6 +129,7 @@ pub(crate) struct Candidate {
     pub(crate) folder_name: String,
     pub(crate) owner_id: Option<String>,
     pub(crate) repo_id: String,
+    pub(crate) key: String,
     pub(crate) scope: String,
     pub(crate) version: String,
     /// Bytes of the payload as recorded at upload; 0 when unknown.
@@ -206,6 +207,56 @@ impl Rules<'_> {
     }
 }
 
+/// A key without its run-specific tail: trailing `-` separated segments are removed while they
+/// are a hex string of at least 6 characters (a hash), only digits (a run number, an attempt), or
+/// a UUID (also one spanning five segments). The first segment is always kept, so a key made only
+/// of such segments is its own family.
+///
+/// `pnpm-cache-Linux-x64-123baa0095a0` is `pnpm-cache-Linux-x64`, `zr-canary-46235780074-1` is
+/// `zr-canary`. A word that happens to be hex of 6 or more letters (`decade`) at the end of a key
+/// is taken for a hash.
+pub(crate) fn key_family(key: &str) -> &str {
+    fn is_hex(segment: &str) -> bool {
+        !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+    fn run_specific(segment: &str) -> bool {
+        (segment.len() >= 6 && is_hex(segment))
+            || (!segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+    let segments: Vec<&str> = key.split('-').collect();
+    let mut end = segments.len();
+    while end > 1 {
+        // A UUID is five segments of 8, 4, 4, 4 and 12 hex digits.
+        let uuid = end
+            .checked_sub(5)
+            .filter(|&start| start >= 1)
+            .and_then(|start| segments.get(start..end))
+            .is_some_and(|tail| {
+                tail.iter()
+                    .zip([8, 4, 4, 4, 12])
+                    .all(|(segment, length)| segment.len() == length && is_hex(segment))
+            });
+        if uuid {
+            end = end.saturating_sub(5);
+        } else if segments
+            .get(end.saturating_sub(1))
+            .is_some_and(|last| run_specific(last))
+        {
+            end = end.saturating_sub(1);
+        } else {
+            break;
+        }
+    }
+    // `end` is a count of segments, so the family is the key up to the end of segment `end - 1`.
+    let length = segments
+        .iter()
+        .take(end)
+        .map(|segment| segment.len())
+        .sum::<usize>()
+        .saturating_add(end.saturating_sub(1));
+    key.get(..length).unwrap_or(key)
+}
+
 /// Usage is brought down to this share of a cap, so the next upload does not trigger another
 /// round; the same margin as the global budget's.
 const CAP_TARGET_PERCENT: u64 = 90;
@@ -255,12 +306,17 @@ pub(crate) fn plan<'a>(
         }
     }
 
-    // Keep the newest N saves of each (repository, scope, version).
-    let mut groups: BTreeMap<(&str, &str, &str), Vec<usize>> = BTreeMap::new();
+    // Keep the newest N saves of each (repository, scope, version, key family).
+    let mut groups: BTreeMap<(&str, &str, &str, &str), Vec<usize>> = BTreeMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
         if alive[index] && limits[index].keep_newest.is_some() {
             groups
-                .entry((&candidate.repo_id, &candidate.scope, &candidate.version))
+                .entry((
+                    &candidate.repo_id,
+                    &candidate.scope,
+                    &candidate.version,
+                    key_family(&candidate.key),
+                ))
                 .or_default()
                 .push(index);
         }
