@@ -166,10 +166,14 @@ const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10)
 #[derive(Debug, Default)]
 pub(crate) struct PolicyCache {
     loaded: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<[Policy]>)>>,
+    /// Bumped by every `invalidate`, so a load that began before one is not cached.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl PolicyCache {
     pub(crate) fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self
             .loaded
             .lock()
@@ -188,12 +192,19 @@ impl PolicyCache {
         if let Some(policies) = fresh() {
             return Ok(policies);
         }
-        let policies = std::sync::Arc::from(load(db).await?);
-        *self
-            .loaded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((std::time::Instant::now(), std::sync::Arc::clone(&policies)));
+        let started = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let policies: std::sync::Arc<[Policy]> = std::sync::Arc::from(load(db).await?);
+        {
+            let mut loaded = self
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A policy change landed while loading: these may be the old ones, so use them once
+            // without caching them.
+            if self.generation.load(std::sync::atomic::Ordering::SeqCst) == started {
+                *loaded = Some((std::time::Instant::now(), std::sync::Arc::clone(&policies)));
+            }
+        }
         Ok(policies)
     }
 
@@ -310,9 +321,11 @@ pub(crate) fn effective_share(policies: &[Policy], owner: Option<&str>, repo: &s
 }
 
 /// A key without its run-specific tail: trailing `-` separated segments are removed while they
-/// are a hex string of at least 6 characters (a hash), only digits (a run number, an attempt), or
-/// a UUID (also one spanning five segments). The first segment is always kept, so a key made only
-/// of such segments is its own family.
+/// are a hex string of at least 6 characters with a letter in it (a hash), a run number of at
+/// least 8 digits, or a UUID (also one spanning five segments). A short number (an attempt, `1`)
+/// is removed only right behind another run-specific segment; on its own it is part of the key,
+/// as in a matrix (`deps-node-18`, `deps-ubuntu-20-04`). The first segment is always kept, so a
+/// key made only of such segments is its own family.
 ///
 /// `pnpm-cache-Linux-x64-123baa0095a0` is `pnpm-cache-Linux-x64`, `zr-canary-46235780074-1` is
 /// `zr-canary`. A word that happens to be hex of 6 or more letters (`decade`) at the end of a key
@@ -321,30 +334,49 @@ pub(crate) fn key_family(key: &str) -> &str {
     fn is_hex(segment: &str) -> bool {
         !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
+    fn is_digits(segment: &str) -> bool {
+        !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    /// A hash or a run id, which no version number or matrix leg is.
     fn run_specific(segment: &str) -> bool {
-        (segment.len() >= 6 && is_hex(segment))
-            || (!segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+        if is_digits(segment) {
+            segment.len() >= 8
+        } else {
+            segment.len() >= 6 && is_hex(segment)
+        }
+    }
+    // A UUID is five segments of 8, 4, 4, 4 and 12 hex digits, ending just before `end`.
+    fn uuid_start(segments: &[&str], end: usize) -> Option<usize> {
+        end.checked_sub(5)
+            .filter(|&start| start >= 1)
+            .filter(|&start| {
+                segments.get(start..end).is_some_and(|tail| {
+                    tail.iter()
+                        .zip([8, 4, 4, 4, 12])
+                        .all(|(segment, length)| segment.len() == length && is_hex(segment))
+                })
+            })
     }
     let segments: Vec<&str> = key.split('-').collect();
     let mut end = segments.len();
     while end > 1 {
-        // A UUID is five segments of 8, 4, 4, 4 and 12 hex digits.
-        let uuid = end
-            .checked_sub(5)
-            .filter(|&start| start >= 1)
-            .and_then(|start| segments.get(start..end))
-            .is_some_and(|tail| {
-                tail.iter()
-                    .zip([8, 4, 4, 4, 12])
-                    .all(|(segment, length)| segment.len() == length && is_hex(segment))
-            });
-        if uuid {
-            end = end.saturating_sub(5);
-        } else if segments
-            .get(end.saturating_sub(1))
-            .is_some_and(|last| run_specific(last))
-        {
+        let last = segments.get(end.saturating_sub(1)).copied().unwrap_or("");
+        if let Some(start) = uuid_start(&segments, end) {
+            end = start;
+        } else if run_specific(last) {
             end = end.saturating_sub(1);
+        } else if is_digits(last) && end > 2 {
+            // A short number counts only behind a run-specific segment or a UUID.
+            let before = end.saturating_sub(1);
+            let behind = segments
+                .get(before.saturating_sub(1))
+                .copied()
+                .unwrap_or("");
+            if run_specific(behind) || uuid_start(&segments, before).is_some() {
+                end = before;
+            } else {
+                break;
+            }
         } else {
             break;
         }
