@@ -176,7 +176,33 @@ impl crate::twirp::CacheService for AppState {
             repo_id: scope.repo_id.clone(),
         };
         let started = Instant::now();
-        let matched = self.storage.cache_entry_with_download_url(&query).await?;
+        let lookup = self.storage.cache_entry_with_download_url(&query);
+        let matched = match self.w3.lookup_deadline {
+            None => lookup.await?,
+            // Dropping the lookup at the deadline is safe: it holds no state that outlives it
+            // (see `Storage::cache_entry_with_download_url`).
+            Some(deadline) => match tokio::time::timeout(deadline, lookup).await {
+                Ok(outcome) => outcome?,
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        key = query.primary_key,
+                        deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                        "lookup exceeded its deadline; answering as a miss"
+                    );
+                    self.metrics.record_lookup(LookupResult::Miss);
+                    self.w3.events.record(NewEvent {
+                        key: Some(query.primary_key.clone()),
+                        version: Some(query.version.clone()),
+                        scope: query.scopes.first().cloned(),
+                        duration_ms: Some(elapsed_ms(started)),
+                        ..context.event(EventKind::LookupTimeout)
+                    });
+                    return Ok(twirp::Response::new(
+                        GetCacheEntryDownloadUrlResponse::default(),
+                    ));
+                }
+            },
+        };
         self.metrics.record_lookup(if matched.is_some() {
             LookupResult::Hit
         } else {

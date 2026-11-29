@@ -8,6 +8,7 @@ mod events;
 pub(crate) mod harness;
 mod management;
 mod passthrough;
+mod policies;
 mod reservations;
 mod storage_backends;
 mod tenancy;

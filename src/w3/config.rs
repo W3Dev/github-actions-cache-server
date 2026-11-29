@@ -1,6 +1,7 @@
 //! Configuration of the fork's additions, read from the same variables as upstream's.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use crate::config::ConfigError;
 
@@ -20,6 +21,9 @@ pub(crate) struct W3Config {
     pub(crate) events_retention_days: u32,
     /// Capacity of the queue between request handlers and the event writer.
     pub(crate) event_queue_capacity: usize,
+    /// How long a lookup may take before it is answered as a miss; `None` waits as long as it
+    /// takes.
+    pub(crate) lookup_deadline: Option<Duration>,
 }
 
 impl Default for W3Config {
@@ -29,6 +33,7 @@ impl Default for W3Config {
             require_owner_allowlist: false,
             events_retention_days: DEFAULT_EVENTS_RETENTION_DAYS,
             event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
+            lookup_deadline: None,
         }
     }
 }
@@ -105,6 +110,9 @@ impl W3Config {
                 DEFAULT_EVENT_QUEUE_CAPACITY,
             )?
             .max(1),
+            lookup_deadline: Some(number(vars, "LOOKUP_DEADLINE_MS", 0_u64)?)
+                .filter(|millis| *millis != 0)
+                .map(Duration::from_millis),
         })
     }
 }

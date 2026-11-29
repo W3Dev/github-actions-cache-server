@@ -9,6 +9,7 @@ pub(crate) mod entities;
 pub(crate) mod events;
 pub(crate) mod health;
 mod owners;
+pub(crate) mod policies;
 pub(crate) mod routes;
 
 use std::sync::Arc;
@@ -25,6 +26,8 @@ use crate::error::Result;
 pub(crate) struct W3 {
     pub(crate) owners: Owners,
     pub(crate) events: EventRecorder,
+    /// See `LOOKUP_DEADLINE_MS`.
+    pub(crate) lookup_deadline: Option<std::time::Duration>,
 }
 
 impl W3 {
@@ -32,6 +35,7 @@ impl W3 {
         Ok(Arc::new(Self {
             owners: Owners::load(config, db).await?,
             events: EventRecorder::spawn(db.clone(), config.event_queue_capacity),
+            lookup_deadline: config.lookup_deadline,
         }))
     }
 }

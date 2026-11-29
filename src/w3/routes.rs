@@ -16,6 +16,7 @@ use utoipa::{IntoParams, ToSchema};
 use super::config::is_owner_id;
 use super::entities::events;
 use super::events::EventKind;
+use super::policies::{self, Policy};
 use crate::routes::AppState;
 use crate::routes::management::{ApiError, Query};
 
@@ -262,4 +263,137 @@ pub(crate) async fn list_events(
         items: rows.into_iter().map(Event::from).collect(),
         next_cursor,
     }))
+}
+
+/// An id that may arrive as a string or an integer, such as a repository id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LooseId(String);
+
+impl<'de> Deserialize<'de> for LooseId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Number(u64),
+        }
+        let id = match Raw::deserialize(deserializer)? {
+            Raw::Text(text) => text.trim().to_owned(),
+            Raw::Number(number) => number.to_string(),
+        };
+        if id.is_empty() {
+            Err(serde::de::Error::custom("an id must not be empty"))
+        } else {
+            Ok(Self(id))
+        }
+    }
+}
+
+/// Retention limits; every limit is optional and `null` defers to a less specific policy.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PolicyInput {
+    /// Organization id; `null` for every owner
+    #[schema(value_type = Option<String>)]
+    owner_id: Option<OwnerId>,
+    /// Repository id; `null` for every repository
+    #[schema(value_type = Option<String>)]
+    repo_id: Option<LooseId>,
+    max_bytes: Option<i64>,
+    keep_newest_per_version: Option<i64>,
+    pr_scope_ttl_hours: Option<i64>,
+    idle_ttl_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PoliciesUpdate {
+    items: Vec<PolicyInput>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PolicyView {
+    owner_id: Option<String>,
+    repo_id: Option<String>,
+    /// Cap in bytes: of the repository when `repoId` is set, of the owner's total when only
+    /// `ownerId` is set, of each repository without a cap of its own when neither is
+    max_bytes: Option<i64>,
+    /// Entries kept per repository, scope and version, newest first
+    keep_newest_per_version: Option<i64>,
+    /// Hours a pull request scope (`refs/pull/*`) entry may go unused
+    pr_scope_ttl_hours: Option<i64>,
+    /// Days any entry may go unused
+    idle_ttl_days: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct PoliciesView {
+    items: Vec<PolicyView>,
+}
+
+fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
+    Json(PoliciesView {
+        items: items
+            .into_iter()
+            .map(|policy| PolicyView {
+                owner_id: policy.owner_id,
+                repo_id: policy.repo_id,
+                max_bytes: policy.max_bytes,
+                keep_newest_per_version: policy.keep_newest_per_version,
+                pr_scope_ttl_hours: policy.pr_scope_ttl_hours,
+                idle_ttl_days: policy.idle_ttl_days,
+            })
+            .collect(),
+    })
+}
+
+/// Get policies
+///
+/// The retention policies, enforced by the scheduled cleanup (every ten minutes) on top of the
+/// global size limit. The most specific policy that sets a limit wins: owner and repository,
+/// then repository, owner, and the global default (both `null`).
+#[utoipa::path(
+    get,
+    path = "/policies",
+    tag = "Tenancy",
+    responses((status = 200, body = PoliciesView)),
+)]
+pub(crate) async fn get_policies(
+    State(state): State<AppState>,
+) -> Result<Json<PoliciesView>, ApiError> {
+    Ok(policies_view(policies::load(&state.storage.db).await?))
+}
+
+/// Replace policies
+///
+/// Replaces the whole list. Limits are at least 1 or `null`; a policy may appear once.
+#[utoipa::path(
+    put,
+    path = "/policies",
+    tag = "Tenancy",
+    request_body = PoliciesUpdate,
+    responses((status = 200, body = PoliciesView)),
+)]
+pub(crate) async fn put_policies(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<PoliciesView>, ApiError> {
+    let update: PoliciesUpdate = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?;
+    let items: Vec<Policy> = update
+        .items
+        .into_iter()
+        .map(|item| Policy {
+            owner_id: item.owner_id.map(|id| id.0),
+            repo_id: item.repo_id.map(|id| id.0),
+            max_bytes: item.max_bytes,
+            keep_newest_per_version: item.keep_newest_per_version,
+            pr_scope_ttl_hours: item.pr_scope_ttl_hours,
+            idle_ttl_days: item.idle_ttl_days,
+        })
+        .collect();
+    policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
+    policies::replace(&state.storage.db, &items).await?;
+    Ok(policies_view(items))
 }

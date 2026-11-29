@@ -48,3 +48,26 @@ pub(crate) mod events {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub(crate) mod policies {
+    use sea_orm::entity::prelude::*;
+
+    /// Retention limits for an owner, a repository or both; neither is the global default.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_policies", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        /// `ownerId/repoId`, either side empty when unset; unique where nullable columns are not.
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) policy_key: String,
+        pub(crate) owner_id: Option<String>,
+        pub(crate) repo_id: Option<String>,
+        pub(crate) max_bytes: Option<i64>,
+        pub(crate) keep_newest_per_version: Option<i64>,
+        pub(crate) pr_scope_ttl_hours: Option<i64>,
+        pub(crate) idle_ttl_days: Option<i64>,
+        pub(crate) updated_at: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

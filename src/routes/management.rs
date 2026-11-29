@@ -442,6 +442,7 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(get_storage_location, delete_storage_location))
         .routes(routes!(w3::get_allowed_owners, w3::put_allowed_owners))
         .routes(routes!(w3::list_events))
+        .routes(routes!(w3::get_policies, w3::put_policies))
         .split_for_parts();
     openapi.info = InfoBuilder::new()
         .title("Cache Server Management API")

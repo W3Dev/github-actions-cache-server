@@ -6,6 +6,7 @@
 
 mod baseline;
 mod upload_capabilities;
+mod w3_policies;
 mod w3_tenancy;
 
 use sea_orm::ActiveValue::Set;
@@ -26,6 +27,7 @@ impl MigratorTrait for Migrator {
             Box::new(baseline::Migration),
             Box::new(upload_capabilities::Migration),
             Box::new(w3_tenancy::Migration),
+            Box::new(w3_policies::Migration),
         ]
     }
 }

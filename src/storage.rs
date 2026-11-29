@@ -133,6 +133,9 @@ pub(crate) struct Storage {
     /// One permit per Merge this process may run at once. Each Merge holds storage connections
     /// and buffers for its whole duration; unbounded, a burst of first restores exhausts them.
     merge_slots: Arc<Semaphore>,
+    /// Time every lookup waits after matching, to hold one open in tests.
+    #[cfg(test)]
+    pub(crate) lookup_delay: std::sync::Mutex<std::time::Duration>,
 }
 
 /// Where a folder keeps its Parts.
@@ -251,6 +254,38 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// A direct-download Storage Reader Lease whose URL has not been handed out yet. Dropped before
+/// [`UnusedLease::keep`] (the lookup was cancelled at its deadline, or failed), it releases the
+/// lease instead of leaving it to expire, so an abandoned lookup holds nothing.
+struct UnusedLease {
+    db: Db,
+    lease_id: Option<String>,
+}
+
+impl UnusedLease {
+    fn keep(mut self) {
+        self.lease_id = None;
+    }
+}
+
+impl Drop for UnusedLease {
+    fn drop(&mut self) {
+        let Some(lease_id) = self.lease_id.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.db.clone();
+        // A lease that is not released only delays cleanup until it expires.
+        drop(runtime.spawn(async move {
+            if let Err(error) = release_reader_lease(&db, &lease_id).await {
+                tracing::warn!(%error, lease_id, "failed to release unused Storage Reader Lease");
+            }
+        }));
+    }
+}
+
 /// Sends a chunk unless the receiving side is gone; returns whether it is still listening.
 async fn feed(sender: Option<&mpsc::Sender<io::Result<Bytes>>>, chunk: Bytes) -> bool {
     match sender {
@@ -335,9 +370,22 @@ impl Storage {
             merge_slots: Arc::new(Semaphore::new(config.max_concurrent_merges)),
             config,
             merges: TaskTracker::new(),
+            #[cfg(test)]
+            lookup_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
         };
         storage.reconcile_storage_location_sizes().await?;
         Ok(storage)
+    }
+
+    #[cfg(test)]
+    async fn lookup_gate(&self) {
+        let delay = *self
+            .lookup_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Waits for background merges, e.g. before shutting down.
@@ -1090,6 +1138,10 @@ impl Storage {
     /// and can't walk a later 404 back to a cache miss (`BuildKit` hard-fails the build). So
     /// storage is validated before handing out a URL: a Dangling Cache Entry is self-healed and
     /// matching retried, so a valid candidate under another restore key still wins.
+    ///
+    /// Safe to drop at any await point (the `LOOKUP_DEADLINE_MS` deadline does): each database
+    /// change is one transaction, which rolls back when dropped, and the one lease the lookup can
+    /// create is released by [`UnusedLease`] unless the URL was signed.
     pub(crate) async fn cache_entry_with_download_url(
         &self,
         query: &CacheQuery,
@@ -1098,6 +1150,8 @@ impl Storage {
             let Some(matched) = self.match_cache_entry(query).await? else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            self.lookup_gate().await;
             let entry = matched.entry;
             let location = storage_locations::Entity::find_by_id(entry.location_id.as_str())
                 .one(&self.db.reads)
@@ -1143,8 +1197,15 @@ impl Storage {
                 .await?
                 .ok_or_else(|| Failure::msg("Storage location not found"))?;
             let whole = whole_object(&current);
+            let mut unused_lease = None;
             if let Some((_, scope)) = &whole {
-                create_reader_lease(&tx, &current.id, *scope, expires_at).await?;
+                let lease_id = create_reader_lease(&tx, &current.id, *scope, expires_at).await?;
+                // Armed before the commit: if this future is dropped there, the release is a
+                // no-op on a lease that was rolled back, and releases one that was not.
+                unused_lease = Some(UnusedLease {
+                    db: self.db.clone(),
+                    lease_id: Some(lease_id),
+                });
                 record_download(&tx, &current.id).await?;
             }
             tx.commit().await?;
@@ -1154,6 +1215,9 @@ impl Storage {
                 Some((object, _)) => store.create_download_url(&object, url_ttl).await?,
                 None => default_url,
             };
+            if let Some(lease) = unused_lease {
+                lease.keep();
+            }
             return Ok(Some(DownloadUrlMatch {
                 download_url,
                 entry,
