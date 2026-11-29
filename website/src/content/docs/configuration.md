@@ -36,6 +36,7 @@ The server refuses to start on invalid configuration. A missing required value o
 | [`REQUIRE_OWNER_ALLOWLIST`](#require_owner_allowlist) | `false` |
 | [`EVENTS_RETENTION_DAYS`](#events_retention_days) | `30` |
 | [`EVENT_QUEUE_CAPACITY`](#event_queue_capacity) | `10000` |
+| [`LOOKUP_DEADLINE_MS`](#lookup_deadline_ms) | `0` (off) |
 
 ## Server
 
@@ -256,12 +257,31 @@ Days of event history kept; the hourly cleanup deletes older events. `0` keeps t
 
 Events wait in memory for a background writer that inserts them in batches of up to 200 rows or every 500 ms. A request never waits for the database to record an event. When the queue is full, new events are dropped (and logged), so a slow database costs history, not latency. A crash loses the events of its last half second.
 
+### `LOOKUP_DEADLINE_MS`
+
+- Default: `0` (off)
+
+How long `GetCacheEntryDownloadURL` may take. A lookup that exceeds it is answered as a cache miss (`ok: false`), so a job restores nothing and continues instead of stalling behind a slow database or storage backend, and a `lookup_timeout` event is recorded. The lookup is dropped at the deadline; it is safe to drop at any point: its database changes are single transactions that roll back, and a direct-download lease it took is released at once. A timed-out lookup therefore leaves no lease, row or counter behind. Saves and downloads are not affected.
+
+### Policies
+
+`GET /management-api/policies` returns `{"items":[...]}`; `PUT` with the same shape replaces the whole list atomically (`400` for a limit below 1, a non-numeric `ownerId` or the same policy twice). An item is `{"ownerId":"174719341"|null,"repoId":"123"|null,"maxBytes":..|null,"keepNewestPerVersion":..|null,"prScopeTtlHours":..|null,"idleTtlDays":..|null}`; ids may be sent as numbers. Both ids `null` is the global default.
+
+For each entry, each limit comes from the most specific item that sets it: owner and repository, then repository, then owner, then the default. `null` defers to the next item. The limits:
+
+- `idleTtlDays`: delete entries not restored or saved for that long.
+- `prScopeTtlHours`: the same for entries whose scope starts with `refs/pull/`.
+- `keepNewestPerVersion`: keep only the newest N saves of each repository, scope and version.
+- `maxBytes`: a size cap. On an item with a repository it caps that repository; on an owner-only item it caps the owner's total across repositories; on the default item it is the cap of each repository without one of its own. Over the cap, the least recently used entries (last restore, else last save) are deleted until usage is at 90% of it. Sizes are the payload bytes recorded at upload.
+
+Enforcement is the `cleanup:policies` task, every 10 minutes (and at startup), in this order: age limits, keep-newest, repository caps, owner caps, then the global [`CACHE_MAX_SIZE_BYTES`](#cache_max_size_bytes) or filesystem budget. A cap can therefore be exceeded for up to ten minutes. Deletions use the same guards as every other cleanup: an entry whose data a download or merge is reading is skipped and judged again by the next run. Entries saved before owners were recorded have no owner, so only repository and default items apply to them. [`DISABLE_CLEANUP_JOBS`](#disable_cleanup_jobs) disables the task.
+
 ### Tenancy and event endpoints
 
 All need the `X-Api-Key` header ([`MANAGEMENT_API_KEY`](#management_api_key)) and are listed in the OpenAPI docs.
 
 - `GET /management-api/allowed-owners` returns `{"ownerIds":[...],"envOwnerIds":[...],"enforced":true}`. `PUT` with `{"ownerIds":["174719341"]}` replaces the stored list, takes effect at once and survives restarts.
-- `GET /management-api/events` lists events, newest first: `ownerId`, `repoId`, `runId`, `jobId`, `kind`, `since` (milliseconds since the Unix epoch), `limit` (1 to 500, default 100) and `cursor` (the `nextCursor` of the previous page). The response is `{"items":[...],"nextCursor":null}`. `kind` is one of `restore_hit` (exact key), `restore_partial` (found by a restore key or key prefix), `restore_miss`, `save` (finalized, with its size), `save_rejected` (no write scope, reservation conflict or unknown upload), `lookup_timeout` (reserved for a lookup deadline, not recorded yet) and `auth_rejected`. An item has `id`, `at`, `kind`, `key`, `version`, `scope`, `ownerId`, `repoId`, `runId`, `jobId`, `runnerId`, `bytes` and `durationMs`; those that do not apply are `null`. A restore names the matched key (the requested key on a miss); `durationMs` is the lookup time, or for a save the time from reservation to finalization. `ownerId`, `runId`, `jobId` and `runnerId` come from the token's `repository_owner_id`, `run_id`, `job_id` and `runner_id` claims. An `auth_rejected` event carries them only when the token's signature was valid.
+- `GET /management-api/events` lists events, newest first: `ownerId`, `repoId`, `runId`, `jobId`, `kind`, `since` (milliseconds since the Unix epoch), `limit` (1 to 500, default 100) and `cursor` (the `nextCursor` of the previous page). The response is `{"items":[...],"nextCursor":null}`. `kind` is one of `restore_hit` (exact key), `restore_partial` (found by a restore key or key prefix), `restore_miss`, `save` (finalized, with its size), `save_rejected` (no write scope, reservation conflict or unknown upload), `lookup_timeout` (a lookup exceeded [`LOOKUP_DEADLINE_MS`](#lookup_deadline_ms) and was answered as a miss) and `auth_rejected`. An item has `id`, `at`, `kind`, `key`, `version`, `scope`, `ownerId`, `repoId`, `runId`, `jobId`, `runnerId`, `bytes` and `durationMs`; those that do not apply are `null`. A restore names the matched key (the requested key on a miss); `durationMs` is the lookup time, or for a save the time from reservation to finalization. `ownerId`, `runId`, `jobId` and `runnerId` come from the token's `repository_owner_id`, `run_id`, `job_id` and `runner_id` claims. An `auth_rejected` event carries them only when the token's signature was valid.
 
 Entries and uploads record the saving token's owner (`ownerId`, also shown by the cache entry endpoints); entries saved before the upgrade have none until they are saved again.
 
