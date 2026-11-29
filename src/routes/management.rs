@@ -5,6 +5,8 @@
 )]
 
 use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
@@ -21,7 +23,7 @@ use sea_orm::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_qs::DuplicateKeyBehavior;
-use tower_http::cors::CorsLayer;
+use subtle::ConstantTimeEq as _;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
 use utoipa::openapi::{InfoBuilder, SecurityRequirement, ServerBuilder};
 use utoipa::{IntoParams, ToSchema};
@@ -572,6 +574,43 @@ async fn delete_storage_location(
     }
 }
 
+/// Compares in constant time for keys of the same length; the length of the real key is not a
+/// secret worth hiding.
+fn key_matches(given: &[u8], expected: &[u8]) -> bool {
+    given.len() == expected.len() && bool::from(given.ct_eq(expected))
+}
+
+/// Failed attempts allowed per window before the API refuses everyone for the rest of it. The
+/// API shares its port with the runners, so guessing the key must not be free. A wrong key from
+/// the dashboard is a misconfiguration that fails every call anyway.
+const MAX_FAILURES: u32 = 30;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct FailureLimit {
+    window: Mutex<Option<(Instant, u32)>>,
+}
+
+impl FailureLimit {
+    /// How much longer the API refuses requests, if it does.
+    fn locked_for(&self) -> Option<Duration> {
+        let current = *self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let (started, failures) = current?;
+        let left = FAILURE_WINDOW.checked_sub(started.elapsed())?;
+        (failures >= MAX_FAILURES).then_some(left)
+    }
+
+    fn fail(&self) {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        match *window {
+            Some((started, failures)) if started.elapsed() < FAILURE_WINDOW => {
+                *window = Some((started, failures.saturating_add(1)));
+            }
+            _ => *window = Some((Instant::now(), 1)),
+        }
+    }
+}
+
 pub(super) fn router(config: &Config) -> Router<AppState> {
     let Some(api_key) = config.management_api_key.clone() else {
         return Router::new().fallback(|| async {
@@ -616,16 +655,32 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
     let docs = Html(Scalar::new(openapi.clone()).to_html());
     let spec = Json(openapi);
 
+    let failures = Arc::new(FailureLimit::default());
     let authenticated = api.route_layer(axum::middleware::from_fn(
         move |request: Request, next: Next| {
-            let authorized = request
-                .headers()
-                .get(API_KEY_HEADER)
-                .is_some_and(|value| value.as_bytes() == api_key.as_bytes());
+            let failures = Arc::clone(&failures);
+            let api_key = api_key.clone();
             async move {
+                if let Some(wait) = failures.locked_for() {
+                    let mut response = ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "TOO_MANY_REQUESTS",
+                        "Too many failed attempts",
+                    )
+                    .into_response();
+                    if let Ok(seconds) = Ord::max(wait.as_secs(), 1).to_string().parse() {
+                        response.headers_mut().insert("retry-after", seconds);
+                    }
+                    return response;
+                }
+                let authorized = request
+                    .headers()
+                    .get(API_KEY_HEADER)
+                    .is_some_and(|value| key_matches(value.as_bytes(), api_key.as_bytes()));
                 if authorized {
                     next.run(request).await
                 } else {
+                    failures.fail();
                     ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Unauthorized")
                         .into_response()
                 }
@@ -637,7 +692,6 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .route("/_docs", get(move || async move { docs }))
         .route("/_docs/spec.json", get(move || async move { spec }))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found") })
-        .layer(CorsLayer::permissive())
 }
 
 #[cfg(test)]

@@ -131,3 +131,44 @@ async fn storage_location_deletion_waits_for_readers() {
         "and its data"
     );
 }
+
+#[tokio::test]
+async fn guessing_the_api_key_locks_the_api_and_cors_is_not_opened() {
+    let server = TestServer::with(&[("MANAGEMENT_API_KEY", "secret")]).await;
+    let http = reqwest::Client::new();
+    let url = format!("{}/management-api/policies", server.url);
+
+    let allowed = http
+        .get(&url)
+        .header("x-api-key", "secret")
+        .header("origin", "https://example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200, "the key works");
+    assert!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "no cross-origin access"
+    );
+
+    for _ in 0..30 {
+        let wrong = http
+            .get(&url)
+            .header("x-api-key", "guess")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 401, "a wrong key");
+    }
+    let locked = http
+        .get(&url)
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), 429, "locked, even for the right key");
+    assert!(locked.headers().contains_key("retry-after"), "says when");
+}
