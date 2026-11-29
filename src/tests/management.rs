@@ -172,3 +172,56 @@ async fn guessing_the_api_key_locks_the_api_and_cors_is_not_opened() {
     assert_eq!(locked.status(), 429, "locked, even for the right key");
     assert!(locked.headers().contains_key("retry-after"), "says when");
 }
+
+#[tokio::test]
+async fn deleting_an_unknown_entry_is_a_404_without_an_audit_row() {
+    let server = TestServer::with(&[("MANAGEMENT_API_KEY", "secret")]).await;
+    let stored = unmerged_location("kept");
+    insert_location(server.db(), &stored).await;
+    let known = entry("known", &stored.id, now_ms());
+    insert_entry(server.db(), &known).await;
+    let http = reqwest::Client::new();
+    let url = |id: &str| format!("{}/management-api/cache-entries/{id}", server.url);
+    let audit = || async {
+        let page: serde_json::Value = http
+            .get(format!("{}/management-api/audit", server.url))
+            .header("x-api-key", "secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        page["items"].as_array().unwrap().len()
+    };
+
+    let unknown = http
+        .delete(url("no-such-entry"))
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404, "an unknown id is not found");
+    assert_eq!(
+        audit().await,
+        0,
+        "nothing was deleted, so nothing is audited"
+    );
+
+    let deleted = http
+        .delete(url(&known.id))
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200, "a known id is deleted");
+    assert_eq!(audit().await, 1, "the deletion is audited");
+    let again = http
+        .delete(url(&known.id))
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 404, "deleting twice is not found");
+    assert_eq!(audit().await, 1, "and adds no row");
+}

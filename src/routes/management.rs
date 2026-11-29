@@ -430,7 +430,10 @@ async fn list_cache_entries(
     delete,
     path = "/cache-entries/{id}",
     tag = "Cache Entries",
-    responses((status = 200)),
+    responses(
+        (status = 200),
+        (status = 404, description = "Cache entry not found; nothing is audited"),
+    ),
 )]
 async fn delete_cache_entry(
     State(state): State<AppState>,
@@ -441,6 +444,9 @@ async fn delete_cache_entry(
     let tx = state.storage.db.pool.begin().await?;
     let (entries, bytes) =
         usage::matching(&tx, cache_entries::Column::Id.eq(id.as_str()).into()).await?;
+    if entries == 0 {
+        return Err(ApiError::not_found("Cache entry not found"));
+    }
     cache_entries::Entity::delete_by_id(id.as_str())
         .exec(&tx)
         .await?;
