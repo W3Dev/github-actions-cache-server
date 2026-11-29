@@ -52,6 +52,9 @@ impl CacheScope {
     /// a feature branch or pull request. Refs of pull requests and tags are never the default
     /// branch, whatever their grants.
     ///
+    /// A heuristic: the token carries no trigger, so a `pull_request_target` or `workflow_run` job
+    /// running untrusted code with a default-branch write token is counted as the default branch.
+    ///
     /// UNVERIFIED against live tokens for tags, `schedule` and `workflow_dispatch` runs; it errs
     /// on `false`, which only hides an entry from `default-branch` sharing.
     pub(crate) fn is_default_branch(&self) -> bool {

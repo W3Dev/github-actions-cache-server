@@ -325,6 +325,25 @@ async fn the_organization_is_searched_by_exact_key_before_prefix_and_newest_firs
 }
 
 #[tokio::test]
+async fn all_serves_a_default_branch_entry_before_a_newer_pull_request_entry() {
+    let server = TestServer::with(&server_vars()).await;
+    share(&server, "all").await;
+    job(&server, Some(ORG), "1003", MAIN)
+        .save("deps-main", b"default branch", 4)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    job(&server, Some(ORG), REPO_A, PULL)
+        .save("deps-pr", b"pull request", 4)
+        .await;
+    let b = job(&server, Some(ORG), REPO_B, FEATURE);
+    assert_eq!(
+        b.restore("deps-", &[]).await.map(|(_, bytes)| bytes),
+        Some(b"default branch".to_vec()),
+        "the default branch entry wins although the pull request entry is newer"
+    );
+}
+
+#[tokio::test]
 async fn sharing_never_crosses_versions() {
     let server = TestServer::with(&server_vars()).await;
     share(&server, "all").await;

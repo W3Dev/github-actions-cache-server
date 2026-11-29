@@ -1190,6 +1190,7 @@ impl Storage {
             )
             .expr_as(rank.finally(i64::MAX), "matchRank")
             .order_by_asc(Expr::col("matchRank"))
+            .order_by_desc(cache_entries::COLUMN.saved_from_default_branch)
             .order_by_desc(cache_entries::COLUMN.updated_at)
             .into_model::<RankedEntry>()
             .one(&self.db.reads)
