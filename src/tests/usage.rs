@@ -62,6 +62,7 @@ async fn seed(
     insert_location(server.db(), &location).await;
     let entry = CacheEntry {
         owner_id: owner.map(str::to_owned),
+        saved_from_default_branch: false,
         repo_id: repo.to_owned(),
         scope: scope.to_owned(),
         ..entry(key, &location.id, updated_at)
@@ -166,6 +167,7 @@ async fn usage_uses_the_latest_download_as_last_access() {
         server.db(),
         &CacheEntry {
             owner_id: Some(OWNER_A.to_owned()),
+            saved_from_default_branch: false,
             ..entry("k", &location.id, 1)
         },
     )

@@ -31,6 +31,9 @@ pub(crate) mod cache_entries {
         pub(crate) location_id: String,
         /// Numeric id of the organization that saved it; `None` before owners were recorded.
         pub(crate) owner_id: Option<String>,
+        /// Whether the saving job ran on the default branch, as far as its token shows; the
+        /// entries `default-branch` sharing may serve to other repositories.
+        pub(crate) saved_from_default_branch: bool,
         #[sea_orm(belongs_to, from = "location_id", to = "id")]
         pub(crate) location: HasOne<super::storage_locations::Entity>,
     }

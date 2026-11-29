@@ -41,6 +41,10 @@ async fn adopts_a_v9_10_database_with_its_data() {
         after.iter().all(|entry| entry.owner_id.is_none()),
         "entries from before have no owner"
     );
+    assert!(
+        after.iter().all(|entry| !entry.saved_from_default_branch),
+        "entries from before are not known to come from the default branch"
+    );
     assert!(!has_kysely_table(&db).await, "Kysely's bookkeeping is gone");
 }
 

@@ -271,3 +271,45 @@ async fn fails_discovery_without_document_or_jwks_uri() {
         "missing jwks_uri is reported: {no_uri}"
     );
 }
+
+#[test]
+fn only_a_lone_writable_branch_grant_is_the_default_branch() {
+    let scope = |grants: &[(&str, u32)]| CacheScope {
+        scopes: grants
+            .iter()
+            .map(|&(scope, permission)| ScopeGrant {
+                scope: scope.to_owned(),
+                permission,
+            })
+            .collect(),
+        repo_id: "1".to_owned(),
+    };
+    for (grants, expected, why) in [
+        (&[("refs/heads/main", 3)][..], true, "one writable grant"),
+        (&[("refs/heads/main", 2)][..], true, "write-only"),
+        (&[("refs/heads/main", 1)][..], false, "read-only"),
+        (
+            &[("refs/heads/feat", 3), ("refs/heads/main", 1)][..],
+            false,
+            "a feature branch reads the default branch",
+        ),
+        (
+            &[("refs/pull/7/merge", 3), ("refs/heads/main", 1)][..],
+            false,
+            "a pull request",
+        ),
+        (
+            &[("refs/pull/7/merge", 3)][..],
+            false,
+            "a pull request without a default-branch grant",
+        ),
+        (&[("refs/tags/v1", 3)][..], false, "a tag"),
+        (
+            &[("refs/heads/a", 3), ("refs/heads/b", 3)][..],
+            false,
+            "several writable grants",
+        ),
+    ] {
+        assert_eq!(scope(grants).is_default_branch(), expected, "{why}");
+    }
+}

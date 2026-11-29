@@ -13,12 +13,13 @@ use crate::error::Failure;
 use crate::http::HttpError;
 use crate::metrics::LookupResult;
 use crate::scope::{CacheScope, Unauthorized};
-use crate::storage::{CacheQuery, CreatedUpload, EntryIdentity};
+use crate::storage::{CacheQuery, CreatedUpload, EntryIdentity, OrgLookup};
 use crate::twirp::{
     CreateCacheEntryRequest, CreateCacheEntryResponse, FinalizeCacheEntryUploadRequest,
     FinalizeCacheEntryUploadResponse, GetCacheEntryDownloadUrlRequest,
     GetCacheEntryDownloadUrlResponse,
 };
+use crate::w3::policies::ShareMode;
 use crate::w3::{EventKind, NewEvent, TokenContext};
 
 impl From<Unauthorized> for TwirpErrorResponse {
@@ -50,6 +51,7 @@ fn save_identity(
         scope: write_scope.scope.clone(),
         repo_id: scope.repo_id.clone(),
         owner_id: context.owner_id.clone(),
+        saved_from_default_branch: scope.is_default_branch(),
     })
 }
 
@@ -168,12 +170,29 @@ impl crate::twirp::CacheService for AppState {
             restore_keys,
             version,
         } = req.into_body();
+        let share = match context.owner_id.as_deref() {
+            None => ShareMode::Off,
+            Some(owner) => {
+                self.w3
+                    .policies
+                    .share_mode(&self.storage.db, Some(owner), &scope.repo_id)
+                    .await?
+            }
+        };
         let query = CacheQuery {
             primary_key: non_empty(key)?,
             restore_keys,
             version: non_empty(version)?,
             scopes: scope.read_scopes(),
             repo_id: scope.repo_id.clone(),
+            org: context
+                .owner_id
+                .clone()
+                .filter(|_owner| share != ShareMode::Off)
+                .map(|owner_id| OrgLookup {
+                    owner_id,
+                    default_branch_only: share == ShareMode::DefaultBranch,
+                }),
         };
         let started = Instant::now();
         let lookup = self.storage.cache_entry_with_download_url(&query);
@@ -213,6 +232,8 @@ impl crate::twirp::CacheService for AppState {
                 key: Some(matched.entry.key.clone()),
                 scope: Some(matched.entry.scope.clone()),
                 bytes: matched.size_bytes,
+                source_repo_id: matched.org_shared.then(|| matched.entry.repo_id.clone()),
+                org_shared: matched.org_shared,
                 ..context.event(if matched.entry.key == query.primary_key {
                     EventKind::RestoreHit
                 } else {

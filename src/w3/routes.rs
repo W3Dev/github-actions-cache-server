@@ -18,7 +18,7 @@ use super::audit;
 use super::config::is_owner_id;
 use super::entities::events;
 use super::events::EventKind;
-use super::policies::{self, Policy};
+use super::policies::{self, Policy, ShareMode};
 use super::usage::{self, GroupBy};
 use crate::routes::AppState;
 use crate::routes::management::{ApiError, Query, actor_header};
@@ -171,6 +171,11 @@ pub(crate) struct Event {
     runner_id: Option<String>,
     bytes: Option<i64>,
     duration_ms: Option<i64>,
+    /// For a restore served from another repository of the organization, that repository;
+    /// otherwise `null`
+    source_repo_id: Option<String>,
+    /// Whether the restore was served from another repository of the organization
+    org_shared: bool,
 }
 
 impl From<events::Model> for Event {
@@ -190,6 +195,8 @@ impl From<events::Model> for Event {
             runner_id: row.runner_id,
             bytes: row.bytes,
             duration_ms: row.duration_ms,
+            source_repo_id: row.source_repo_id,
+            org_shared: row.org_shared,
         }
     }
 }
@@ -316,6 +323,9 @@ pub(crate) struct PolicyInput {
     keep_newest_per_version: Option<i64>,
     pr_scope_ttl_hours: Option<i64>,
     idle_ttl_days: Option<i64>,
+    /// Whether restores may fall back to other repositories of the organization, see
+    /// `PolicyView`
+    share_across_repos: Option<ShareMode>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -338,6 +348,11 @@ pub(crate) struct PolicyView {
     pr_scope_ttl_hours: Option<i64>,
     /// Days any entry may go unused
     idle_ttl_days: Option<i64>,
+    /// `off`, `default-branch` or `all`: whether a restore that misses in its own repository
+    /// may fall back to entries other repositories of the same organization saved (`all`), or
+    /// saved from their default branch (`default-branch`). `null` defers to a less specific
+    /// policy; without any, `off`. Never crosses organizations.
+    share_across_repos: Option<ShareMode>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -356,6 +371,7 @@ fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
                 keep_newest_per_version: policy.keep_newest_per_version,
                 pr_scope_ttl_hours: policy.pr_scope_ttl_hours,
                 idle_ttl_days: policy.idle_ttl_days,
+                share_across_repos: policy.share_across_repos,
             })
             .collect(),
     })
@@ -365,7 +381,8 @@ fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
 ///
 /// The retention policies, enforced by the scheduled cleanup (every ten minutes) on top of the
 /// global size limit. The most specific policy that sets a limit wins: owner and repository,
-/// then repository, owner, and the global default (both `null`).
+/// then repository, owner, and the global default (both `null`). `shareAcrossRepos` is not a
+/// retention limit but is resolved the same way, at restore time (cached for up to 10 s).
 #[utoipa::path(
     get,
     path = "/policies",
@@ -405,10 +422,12 @@ pub(crate) async fn put_policies(
             keep_newest_per_version: item.keep_newest_per_version,
             pr_scope_ttl_hours: item.pr_scope_ttl_hours,
             idle_ttl_days: item.idle_ttl_days,
+            share_across_repos: item.share_across_repos,
         })
         .collect();
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
     policies::replace(&state.storage.db, &items).await?;
+    state.w3.policies.invalidate();
     audit::record(
         &state.storage.db.pool,
         &audit::actor(actor_header(&headers)),

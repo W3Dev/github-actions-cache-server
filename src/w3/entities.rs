@@ -44,6 +44,9 @@ pub(crate) mod events {
         pub(crate) runner_id: Option<String>,
         pub(crate) bytes: Option<i64>,
         pub(crate) duration_ms: Option<i64>,
+        /// Repository whose entry a cross-repository restore served.
+        pub(crate) source_repo_id: Option<String>,
+        pub(crate) org_shared: bool,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -66,6 +69,8 @@ pub(crate) mod policies {
         pub(crate) keep_newest_per_version: Option<i64>,
         pub(crate) pr_scope_ttl_hours: Option<i64>,
         pub(crate) idle_ttl_days: Option<i64>,
+        /// `off`, `default-branch` or `all`.
+        pub(crate) share_across_repos: Option<String>,
         pub(crate) updated_at: i64,
     }
 

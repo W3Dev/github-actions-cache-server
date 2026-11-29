@@ -84,6 +84,7 @@ async fn seed(server: &TestServer, owner: Option<&str>, seed: &Seed<'_>) -> Stor
             updated_at: now_ms().saturating_sub(seed.age_ms),
             location_id: location.id.clone(),
             owner_id: owner.map(str::to_owned),
+            saved_from_default_branch: false,
         },
     )
     .await;

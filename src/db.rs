@@ -289,6 +289,9 @@ pub(crate) struct EntryIdentity {
     /// Organization that owns the repository, when the token says; not part of the identity
     /// (a repository has one owner), so it never enters the reservation hash.
     pub(crate) owner_id: Option<String>,
+    /// Whether the saving job ran on the default branch; recorded on the entry, never part of
+    /// its identity.
+    pub(crate) saved_from_default_branch: bool,
 }
 
 impl EntryIdentity {

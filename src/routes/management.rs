@@ -381,6 +381,7 @@ async fn match_cache_entry(
         version: query.version,
         scopes: query.scopes,
         repo_id: query.repo_id,
+        org: None,
     };
     if query.scopes.is_empty() {
         return Err(ApiError::bad_request(

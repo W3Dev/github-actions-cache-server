@@ -20,6 +20,7 @@ pub(crate) use self::auth::{Rejection, TokenContext};
 pub(crate) use self::config::W3Config;
 pub(crate) use self::events::{EventKind, EventRecorder, NewEvent, RejectionLog};
 pub(crate) use self::owners::Owners;
+pub(crate) use self::policies::PolicyCache;
 use crate::db::Db;
 use crate::error::Result;
 
@@ -32,6 +33,8 @@ pub(crate) struct W3 {
     pub(crate) rejections: RejectionLog,
     /// The cached answer of `/health/ready`.
     pub(crate) readiness: health::Readiness,
+    /// The policies as restores see them, for `shareAcrossRepos`.
+    pub(crate) policies: PolicyCache,
     /// See `LOOKUP_DEADLINE_MS`.
     pub(crate) lookup_deadline: Option<std::time::Duration>,
 }
@@ -43,6 +46,7 @@ impl W3 {
             events: EventRecorder::spawn(db.clone(), config.event_queue_capacity),
             rejections: RejectionLog::default(),
             readiness: health::Readiness::default(),
+            policies: PolicyCache::default(),
             lookup_deadline: config.lookup_deadline,
         }))
     }

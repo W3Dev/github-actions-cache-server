@@ -89,6 +89,10 @@ pub(crate) struct NewEvent {
     pub(crate) runner_id: Option<String>,
     pub(crate) bytes: Option<i64>,
     pub(crate) duration_ms: Option<i64>,
+    /// The repository whose entry a cross-repository restore served.
+    pub(crate) source_repo_id: Option<String>,
+    /// The restore was served from another repository of the organization.
+    pub(crate) org_shared: bool,
 }
 
 impl NewEvent {
@@ -105,6 +109,8 @@ impl NewEvent {
             runner_id: None,
             bytes: None,
             duration_ms: None,
+            source_repo_id: None,
+            org_shared: false,
         }
     }
 }
@@ -136,6 +142,8 @@ fn row(event: NewEvent, at: i64) -> events::ActiveModel {
         runner_id: Set(event.runner_id),
         bytes: Set(event.bytes),
         duration_ms: Set(event.duration_ms),
+        source_repo_id: Set(event.source_repo_id),
+        org_shared: Set(event.org_shared),
     }
 }
 

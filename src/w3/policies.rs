@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::{EntityTrait as _, QueryOrder as _, TransactionTrait as _};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use super::entities::policies;
 use crate::db::{Db, now_ms};
@@ -23,6 +25,37 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// Scopes of pull request refs, the ones `prScopeTtlHours` applies to.
 const PR_SCOPE_PREFIX: &str = "refs/pull/";
 
+/// Whether a repository may restore entries saved by other repositories of its organization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ShareMode {
+    /// Only the repository's own entries (upstream's behaviour).
+    Off,
+    /// Also entries other repositories saved from their default branch.
+    DefaultBranch,
+    /// Also any entry of any other repository, whatever the scope it was saved under.
+    All,
+}
+
+impl ShareMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DefaultBranch => "default-branch",
+            Self::All => "all",
+        }
+    }
+
+    /// A stored value; one this version does not know is read as `off`, the safe side.
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "default-branch" => Self::DefaultBranch,
+            "all" => Self::All,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// One row of the policy list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Policy {
@@ -32,6 +65,7 @@ pub(crate) struct Policy {
     pub(crate) keep_newest_per_version: Option<i64>,
     pub(crate) pr_scope_ttl_hours: Option<i64>,
     pub(crate) idle_ttl_days: Option<i64>,
+    pub(crate) share_across_repos: Option<ShareMode>,
 }
 
 impl Policy {
@@ -53,6 +87,7 @@ impl From<policies::Model> for Policy {
             keep_newest_per_version: row.keep_newest_per_version,
             pr_scope_ttl_hours: row.pr_scope_ttl_hours,
             idle_ttl_days: row.idle_ttl_days,
+            share_across_repos: row.share_across_repos.as_deref().map(ShareMode::parse),
         }
     }
 }
@@ -113,6 +148,7 @@ pub(crate) async fn replace(db: &Db, items: &[Policy]) -> Result<()> {
             keep_newest_per_version: Set(item.keep_newest_per_version),
             pr_scope_ttl_hours: Set(item.pr_scope_ttl_hours),
             idle_ttl_days: Set(item.idle_ttl_days),
+            share_across_repos: Set(item.share_across_repos.map(|mode| mode.as_str().to_owned())),
             updated_at: Set(updated_at),
         }))
         .exec_without_returning(&tx)
@@ -120,6 +156,56 @@ pub(crate) async fn replace(db: &Db, items: &[Policy]) -> Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// How long a restore may see the policies as they were. Another replica's change takes this
+/// long to arrive; this process's own changes invalidate at once.
+const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The policy list kept in memory, so that a restore that misses does not read the table.
+#[derive(Debug, Default)]
+pub(crate) struct PolicyCache {
+    loaded: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<[Policy]>)>>,
+}
+
+impl PolicyCache {
+    pub(crate) fn invalidate(&self) {
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    async fn policies(&self, db: &Db) -> Result<std::sync::Arc<[Policy]>> {
+        let fresh = || {
+            self.loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < POLICY_CACHE_TTL)
+                .map(|(_, policies)| std::sync::Arc::clone(policies))
+        };
+        if let Some(policies) = fresh() {
+            return Ok(policies);
+        }
+        let policies = std::sync::Arc::from(load(db).await?);
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((std::time::Instant::now(), std::sync::Arc::clone(&policies)));
+        Ok(policies)
+    }
+
+    /// The sharing mode of a repository's restores.
+    pub(crate) async fn share_mode(
+        &self,
+        db: &Db,
+        owner: Option<&str>,
+        repo: &str,
+    ) -> Result<ShareMode> {
+        Ok(effective_share(&self.policies(db).await?, owner, repo))
+    }
 }
 
 /// A cache entry as policies see it.
@@ -199,12 +285,28 @@ impl Rules<'_> {
             .find_map(|policy| policy.max_bytes)
     }
 
+    /// The sharing mode that applies to `repo` of `owner`: the most specific policy that sets it,
+    /// else `off`.
+    fn share_mode(&self, owner: Option<&str>, repo: &str) -> ShareMode {
+        self.applicable(owner, repo)
+            .find_map(|policy| policy.share_across_repos)
+            .unwrap_or(ShareMode::Off)
+    }
+
     fn owner_cap(&self, owner: &str) -> Option<i64> {
         self.0
             .iter()
             .find(|policy| policy.owner_id.as_deref() == Some(owner) && policy.repo_id.is_none())
             .and_then(|policy| policy.max_bytes)
     }
+}
+
+/// The sharing mode of a repository's restores. Without an owner nothing is ever shared.
+pub(crate) fn effective_share(policies: &[Policy], owner: Option<&str>, repo: &str) -> ShareMode {
+    if owner.is_none() {
+        return ShareMode::Off;
+    }
+    Rules(policies).share_mode(owner, repo)
 }
 
 /// A key without its run-specific tail: trailing `-` separated segments are removed while they

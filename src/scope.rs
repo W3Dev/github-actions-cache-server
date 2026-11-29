@@ -46,6 +46,23 @@ impl CacheScope {
             .find(|grant| grant.permission & WRITE_PERMISSION != 0)
     }
 
+    /// Whether the job that holds this token ran on the repository's default branch, as far as
+    /// the token shows: its only grant is writable. A job on another branch is also granted
+    /// read-only access to the default branch, so a writable grant next to a read-only one is
+    /// a feature branch or pull request. Refs of pull requests and tags are never the default
+    /// branch, whatever their grants.
+    ///
+    /// UNVERIFIED against live tokens for tags, `schedule` and `workflow_dispatch` runs; it errs
+    /// on `false`, which only hides an entry from `default-branch` sharing.
+    pub(crate) fn is_default_branch(&self) -> bool {
+        let [only] = self.scopes.as_slice() else {
+            return false;
+        };
+        only.permission & WRITE_PERMISSION != 0
+            && !only.scope.starts_with("refs/pull/")
+            && !only.scope.starts_with("refs/tags/")
+    }
+
     /// Readable scope names by descending permission, the order restores search them in.
     pub(crate) fn read_scopes(&self) -> Vec<String> {
         let mut grants: Vec<ScopeGrant> = self

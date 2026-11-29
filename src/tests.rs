@@ -7,6 +7,7 @@ mod downloads;
 mod events;
 pub(crate) mod harness;
 mod management;
+mod org_sharing;
 mod passthrough;
 mod policies;
 mod reservations;

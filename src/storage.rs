@@ -64,6 +64,18 @@ pub(crate) struct CacheQuery {
     pub(crate) version: String,
     pub(crate) scopes: Vec<String>,
     pub(crate) repo_id: String,
+    /// Set when the requesting repository may also restore from other repositories of its
+    /// organization, once its own entries miss.
+    pub(crate) org: Option<OrgLookup>,
+}
+
+/// Which entries of other repositories a restore may fall back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrgLookup {
+    /// The requesting organization; entries of any other, or of none, are never served.
+    pub(crate) owner_id: String,
+    /// Only entries saved from the default branch, else any.
+    pub(crate) default_branch_only: bool,
 }
 
 /// How a cache entry matched a [`CacheQuery`].
@@ -90,6 +102,8 @@ pub(crate) struct DownloadUrlMatch {
     pub(crate) entry: CacheEntry,
     /// Size of the payload, when recorded.
     pub(crate) size_bytes: Option<i64>,
+    /// The entry belongs to another repository of the organization.
+    pub(crate) org_shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +856,7 @@ impl Storage {
         let entry = cache_entries::ActiveModel {
             updated_at: Set(now_ms()),
             location_id: Set(location.id.clone()),
+            saved_from_default_branch: Set(identity.saved_from_default_branch),
             // A save by a token that names no owner keeps the one an earlier save recorded.
             owner_id: identity
                 .owner_id
@@ -1132,6 +1147,73 @@ impl Storage {
         }))
     }
 
+    /// The fallback of a restore that missed in its own repository: the newest entry of another
+    /// repository of the same organization, an exact key before a prefix for the primary key and
+    /// then each restore key. Entries without an owner never match.
+    async fn match_org_entry(
+        &self,
+        query: &CacheQuery,
+        org: &OrgLookup,
+    ) -> Result<Option<CacheEntryMatch>> {
+        let keys: Vec<&str> = std::iter::once(query.primary_key.as_str())
+            .chain(query.restore_keys.iter().map(String::as_str))
+            .collect();
+        let prefix = |key: &str| self.db.dialect.starts_with(cache_entries::Column::Key, key);
+        // Every (key, exact) candidate in the order matching tries them.
+        let candidates = || {
+            keys.iter()
+                .enumerate()
+                .flat_map(|(index, &key)| [(index, key, true), (index, key, false)])
+        };
+        let rank = candidates().enumerate().fold(
+            CaseStatement::new(),
+            |rank, (position, (_, key, exact))| {
+                let condition = if exact {
+                    cache_entries::COLUMN.key.eq(key)
+                } else {
+                    prefix(key)
+                };
+                rank.case(condition, i64::try_from(position).unwrap_or(i64::MAX))
+            },
+        );
+        let mut found = cache_entries::Entity::find()
+            .filter(cache_entries::COLUMN.owner_id.eq(org.owner_id.as_str()))
+            .filter(cache_entries::COLUMN.repo_id.ne(query.repo_id.as_str()))
+            .filter(cache_entries::COLUMN.version.eq(query.version.as_str()));
+        if org.default_branch_only {
+            found = found.filter(cache_entries::COLUMN.saved_from_default_branch.eq(true));
+        }
+        let best = found
+            .filter(
+                keys.iter()
+                    .fold(Condition::any(), |any, key| any.add(prefix(key))),
+            )
+            .expr_as(rank.finally(i64::MAX), "matchRank")
+            .order_by_asc(Expr::col("matchRank"))
+            .order_by_desc(cache_entries::COLUMN.updated_at)
+            .into_model::<RankedEntry>()
+            .one(&self.db.reads)
+            .await?;
+        let Some((best, (index, _, exact))) = best.and_then(|best| {
+            let candidate = usize::try_from(best.match_rank)
+                .ok()
+                .and_then(|position| candidates().nth(position))?;
+            Some((best, candidate))
+        }) else {
+            return Ok(None);
+        };
+        let match_type = match (index == 0, exact) {
+            (true, true) => MatchType::ExactPrimary,
+            (true, false) => MatchType::PrefixedPrimary,
+            (false, true) => MatchType::ExactRestore,
+            (false, false) => MatchType::PrefixedRestore,
+        };
+        Ok(Some(CacheEntryMatch {
+            entry: best.entry,
+            match_type,
+        }))
+    }
+
     /// Matches a cache entry and hands out a URL to download it from.
     ///
     /// Returning a download URL is a promise the data exists: the client commits to downloading
@@ -1147,7 +1229,15 @@ impl Storage {
         query: &CacheQuery,
     ) -> Result<Option<DownloadUrlMatch>> {
         for _attempt in 0..MAX_DANGLING_PURGE_ATTEMPTS {
-            let Some(matched) = self.match_cache_entry(query).await? else {
+            let mut org_shared = false;
+            let mut matched = self.match_cache_entry(query).await?;
+            if matched.is_none()
+                && let Some(org) = &query.org
+            {
+                matched = self.match_org_entry(query, org).await?;
+                org_shared = matched.is_some();
+            }
+            let Some(matched) = matched else {
                 return Ok(None);
             };
             #[cfg(test)]
@@ -1183,6 +1273,7 @@ impl Storage {
                     download_url: default_url,
                     entry,
                     size_bytes: location.size_bytes,
+                    org_shared,
                 }));
             };
 
@@ -1222,6 +1313,7 @@ impl Storage {
                 download_url,
                 entry,
                 size_bytes: location.size_bytes,
+                org_shared,
             }));
         }
         tracing::warn!("exhausted Dangling Cache Entry purge attempts; returning cache miss");

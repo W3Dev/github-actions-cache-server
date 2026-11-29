@@ -306,3 +306,46 @@ fn validation_rejects_duplicates_and_non_positive_limits() {
     assert!(validate(&[item(None, Some(0))]).is_err());
     assert!(validate(&[item(None, Some(-5))]).is_err());
 }
+
+#[test]
+fn sharing_follows_the_most_specific_policy_and_defaults_to_off() {
+    let policy = |owner: Option<&str>, repo: Option<&str>, share| Policy {
+        owner_id: owner.map(str::to_owned),
+        repo_id: repo.map(str::to_owned),
+        share_across_repos: share,
+        ..Policy::default()
+    };
+    assert_eq!(
+        effective_share(&[], Some("7"), "1"),
+        ShareMode::Off,
+        "no policy"
+    );
+    let policies = [
+        policy(None, None, Some(ShareMode::DefaultBranch)),
+        policy(Some("7"), None, Some(ShareMode::All)),
+        policy(Some("7"), Some("2"), Some(ShareMode::Off)),
+        policy(None, Some("3"), Some(ShareMode::Off)),
+        policy(Some("8"), None, None),
+    ];
+    for (owner, repo, expected, why) in [
+        (Some("9"), "1", ShareMode::DefaultBranch, "global default"),
+        (Some("7"), "1", ShareMode::All, "owner overrides global"),
+        (
+            Some("7"),
+            "2",
+            ShareMode::Off,
+            "owner and repo is most specific",
+        ),
+        (Some("9"), "3", ShareMode::Off, "repo overrides global"),
+        (Some("7"), "3", ShareMode::Off, "repo overrides owner"),
+        (Some("8"), "1", ShareMode::DefaultBranch, "null inherits"),
+        (
+            None,
+            "1",
+            ShareMode::Off,
+            "a token without an owner never shares",
+        ),
+    ] {
+        assert_eq!(effective_share(&policies, owner, repo), expected, "{why}");
+    }
+}

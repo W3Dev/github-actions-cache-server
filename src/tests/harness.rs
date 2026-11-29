@@ -314,6 +314,7 @@ pub(crate) fn entry(key: &str, location_id: &str, updated_at: i64) -> CacheEntry
         updated_at,
         location_id: location_id.to_owned(),
         owner_id: None,
+        saved_from_default_branch: false,
     }
 }
 
@@ -346,6 +347,7 @@ pub(crate) fn query(keys: &[&str]) -> CacheQuery {
         version: VERSION.to_owned(),
         scopes: vec![SCOPE.to_owned()],
         repo_id: REPO_ID.to_owned(),
+        org: None,
     }
 }
 
@@ -356,6 +358,7 @@ pub(crate) fn identity(key: &str) -> EntryIdentity {
         scope: SCOPE.to_owned(),
         repo_id: REPO_ID.to_owned(),
         owner_id: None,
+        saved_from_default_branch: false,
     }
 }
 
