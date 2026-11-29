@@ -177,8 +177,8 @@ Disables all cleanup jobs. Each job runs once at startup, then once per period:
 | Period     | Job                                                                             |
 | ---------- | ------------------------------------------------------------------------------- |
 | 5 minutes  | Delete uploads without activity for over a minute                               |
-| 10 minutes | Delete parts of merged entries, and storage locations without an entry          |
-| 1 hour     | Reset stalled merges and expired leases                                         |
+| 10 minutes | Delete parts of merged entries, storage locations without an entry, and apply retention policies |
+| 1 hour     | Reset stalled merges and expired leases, and prune old events                   |
 | 24 hours   | Delete entries older than `CACHE_CLEANUP_OLDER_THAN_DAYS`, and orphaned storage |
 
 ## Token validation

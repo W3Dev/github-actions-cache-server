@@ -23,6 +23,7 @@ A self-hosted, drop-in replacement for GitHub's cache service, written in Rust. 
 - ⚡ **Direct downloads**: optionally hand runners a signed storage URL so restores skip the server
 - 🧹 **Runs itself**: age- and size-based eviction, orphan cleanup, self-healing when storage drifts
 - 📊 **Observable**: Prometheus `/metrics`, `/health`, management API with OpenAPI docs
+- 🏢 **Multi-tenant controls**: owner allowlist, per-request events, usage per owner/repo/scope, audited bulk delete, retention policies and `/health/ready` (see [Tenancy, events and readiness](website/src/content/docs/configuration.md#tenancy-events-and-readiness))
 - ☸️ **Deploy anywhere**: multi-arch image (amd64/arm64), Docker Compose or Helm, GitHub Enterprise Server
 
 ## Quick start
