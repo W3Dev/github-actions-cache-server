@@ -313,3 +313,38 @@ fn only_a_lone_writable_branch_grant_is_the_default_branch() {
         assert_eq!(scope(grants).is_default_branch(), expected, "{why}");
     }
 }
+
+#[test]
+fn results_scopes_are_read_from_the_scp_claim() {
+    assert_eq!(
+        results_scopes(
+            "Actions.Results:run-1:job-1 Actions.GenericRead:x:y Actions.Results:run-2:job-2"
+        ),
+        [
+            ("run-1".to_owned(), "job-1".to_owned()),
+            ("run-2".to_owned(), "job-2".to_owned())
+        ]
+    );
+    for malformed in [
+        "",
+        "Actions.Results",
+        "Actions.Results:run",
+        "Actions.Results::job",
+        "Other:a:b",
+    ] {
+        assert!(results_scopes(malformed).is_empty(), "{malformed:?}");
+    }
+    let access = ResultsAccess {
+        context: TokenContext::default(),
+        runs: results_scopes("Actions.Results:run-1:job-1"),
+    };
+    assert!(access.covers("run-1", "job-1"));
+    for (run, job) in [
+        ("run-1", "job-2"),
+        ("run-2", "job-1"),
+        ("job-1", "run-1"),
+        ("", ""),
+    ] {
+        assert!(!access.covers(run, job), "{run} {job}");
+    }
+}

@@ -5,6 +5,7 @@ use sea_orm::{
     ColumnTrait as _, ConnectionTrait, EntityTrait as _, QueryFilter as _, QuerySelect as _,
 };
 
+use super::entities::artifacts;
 use crate::db::{cache_entries, storage_locations};
 use crate::error::Result;
 
@@ -149,4 +150,64 @@ pub(crate) async fn matching(
         .await?;
     let (entries, bytes) = row.unwrap_or((0, None));
     Ok((clamp(entries), clamp(bytes.unwrap_or(0))))
+}
+
+/// Owner, repository, artifacts, bytes.
+type ArtifactRow = (Option<String>, Option<String>, i64, Option<i64>);
+
+/// The artifacts of one owner, or of one repository of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactGroup {
+    pub(crate) owner_id: Option<String>,
+    /// Set only when grouped by repository.
+    pub(crate) repo_id: Option<String>,
+    pub(crate) artifacts: u64,
+    pub(crate) bytes: u64,
+}
+
+/// Artifacts and their bytes per owner, or (grouped by `Repo`) per owner and repository. Expired
+/// artifacts the cleanup has not removed yet still occupy storage, so they count.
+pub(crate) async fn artifact_usage(
+    connection: &impl ConnectionTrait,
+    group_by: GroupBy,
+    owner_id: Option<&str>,
+    repo_id: Option<&str>,
+) -> Result<Vec<ArtifactGroup>> {
+    let by_repo = group_by == GroupBy::Repo;
+    let sum = Func::cast_as(
+        Func::sum(artifacts::Column::SizeBytes.into_expr()),
+        Alias::new(integer_type(connection)),
+    );
+    let mut query = artifacts::Entity::find()
+        .select_only()
+        .column(artifacts::Column::OwnerId)
+        .group_by(artifacts::Column::OwnerId);
+    if by_repo {
+        query = query
+            .column(artifacts::Column::RepoId)
+            .group_by(artifacts::Column::RepoId);
+    } else {
+        query = query.column_as(Expr::value(Option::<String>::None), "unusedRepo");
+    }
+    if let Some(owner_id) = owner_id {
+        query = query.filter(artifacts::Column::OwnerId.eq(owner_id));
+    }
+    if let Some(repo_id) = repo_id {
+        query = query.filter(artifacts::Column::RepoId.eq(repo_id));
+    }
+    let rows: Vec<ArtifactRow> = query
+        .column_as(artifacts::Column::Id.into_expr().count(), "artifacts")
+        .column_as(SimpleExpr::from(sum), "bytes")
+        .into_tuple()
+        .all(connection)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ArtifactGroup {
+            owner_id: row.0,
+            repo_id: row.1,
+            artifacts: clamp(row.2),
+            bytes: clamp(row.3.unwrap_or(0)),
+        })
+        .collect())
 }

@@ -47,6 +47,8 @@ pub(crate) enum Task {
     Events,
     /// Enforce the retention policies of `/management-api/policies`, then the global budget.
     Policies,
+    /// Delete self-hosted artifacts past their expiry.
+    Artifacts,
 }
 
 impl Task {
@@ -60,6 +62,7 @@ impl Task {
             Self::Merges => "cleanup:merges",
             Self::Events => "cleanup:events",
             Self::Policies => "cleanup:policies",
+            Self::Artifacts => "cleanup:artifacts",
         }
     }
 }
@@ -69,7 +72,12 @@ const SCHEDULES: [(Duration, &[Task]); 4] = [
     (Duration::from_mins(5), &[Task::Uploads]),
     (
         Duration::from_mins(10),
-        &[Task::Parts, Task::StorageLocations, Task::Policies],
+        &[
+            Task::Parts,
+            Task::StorageLocations,
+            Task::Policies,
+            Task::Artifacts,
+        ],
     ),
     (Duration::from_hours(1), &[Task::Merges, Task::Events]),
     (
@@ -91,6 +99,8 @@ pub(crate) struct CleanupSummary {
     pub(crate) deleted_events: u64,
     /// Entries deleted by a retention policy.
     pub(crate) policy_deleted_entries: u64,
+    /// Self-hosted artifacts deleted for having expired.
+    pub(crate) deleted_artifacts: u64,
     pub(crate) inspected_folders: u64,
     pub(crate) authorized_folders: u64,
     pub(crate) grace_period_folders: u64,
@@ -196,6 +206,7 @@ impl Cleanup {
                 Task::Merges => self.merges(&mut summary).await,
                 Task::Events => self.events(&mut summary).await,
                 Task::Policies => self.policies(&mut summary, &mut failures).await,
+                Task::Artifacts => self.artifacts(&mut summary).await,
             }
         };
         drop(running);
@@ -448,6 +459,15 @@ impl Cleanup {
         Ok(())
     }
 
+    /// Deletes the artifacts past their expiry, with their data.
+    async fn artifacts(&self, summary: &mut CleanupSummary) -> Result<()> {
+        let expired =
+            crate::w3::artifacts::expire(&self.storage, now_ms(), u64::from(PAGE_SIZE)).await?;
+        summary.deleted_artifacts = expired.artifacts;
+        summary.reclaimed(0, expired.bytes);
+        Ok(())
+    }
+
     async fn events(&self, summary: &mut CleanupSummary) -> Result<()> {
         // Runs only with a retention period; without one the run is marked skipped.
         let Some(retention) = self.events_retention else {
@@ -600,7 +620,12 @@ pub(crate) async fn reconcile_orphaned_storage(
         .into_tuple()
         .all(&db.pool)
         .await?;
-    let authorized: HashSet<String> = locations.into_iter().chain(uploads).collect();
+    let artifacts = crate::w3::artifacts::folders(db).await?;
+    let authorized: HashSet<String> = locations
+        .into_iter()
+        .chain(uploads)
+        .chain(artifacts)
+        .collect();
     let cutoff = now.saturating_sub(i64::try_from(grace_period.as_millis()).unwrap_or(i64::MAX));
 
     let mut orphaned = Vec::new();

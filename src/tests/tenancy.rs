@@ -137,8 +137,16 @@ async fn the_runtime_allowlist_is_managed_through_the_api_and_persisted() {
         .unwrap();
     assert_eq!(
         updated,
-        json!({ "ownerIds": ["7", OTHER], "envOwnerIds": [ALLOWED], "enforced": true }),
-        "ids are normalized and sorted; the environment's stay separate"
+        json!({
+            "ownerIds": ["7", OTHER],
+            "owners": [
+                { "id": "7", "cache": true, "artifacts": false },
+                { "id": OTHER, "cache": true, "artifacts": false },
+            ],
+            "envOwnerIds": [ALLOWED],
+            "enforced": true,
+        }),
+        "ids are normalized and sorted, and cache only; the environment's stay separate"
     );
     assert_eq!(
         allowed_owners(&server).await,
@@ -217,4 +225,103 @@ async fn saved_entries_record_their_owner() {
             "{key} belongs to its owner"
         );
     }
+}
+
+#[tokio::test]
+async fn owners_carry_a_flag_per_feature() {
+    let server = TestServer::with(&[
+        ("REQUIRE_OWNER_ALLOWLIST", "true"),
+        ("MANAGEMENT_API_KEY", "secret"),
+    ])
+    .await;
+    let updated: serde_json::Value = put_owners(
+        &server,
+        json!({
+            "ownerIds": [OTHER],
+            "owners": [
+                { "id": ALLOWED, "artifacts": true },
+                { "id": 7, "cache": false, "artifacts": true },
+                { "id": OTHER, "cache": false },
+            ],
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        updated["owners"],
+        json!([
+            { "id": ALLOWED, "cache": true, "artifacts": true },
+            { "id": "7", "cache": false, "artifacts": true },
+            { "id": OTHER, "cache": false, "artifacts": false },
+        ]),
+        "`owners` wins over `ownerIds`; cache defaults on, artifacts off"
+    );
+    for (owner, status) in [(ALLOWED, 200), ("7", 401), (OTHER, 401), ("1", 401)] {
+        assert_eq!(
+            lookup(&server, &json!({ "repository_owner_id": owner }))
+                .await
+                .status(),
+            status,
+            "cache of {owner}"
+        );
+    }
+    let owners = &server.state.w3.owners;
+    assert!(owners.serves_artifacts(Some(ALLOWED)));
+    assert!(
+        owners.serves_artifacts(Some("7")),
+        "independent of the cache flag"
+    );
+    assert!(!owners.serves_artifacts(Some(OTHER)));
+    assert!(!owners.serves_artifacts(Some("1")), "unlisted");
+    assert!(!owners.serves_artifacts(None), "no owner");
+
+    assert_eq!(
+        put_owners(&server, json!({ "owners": [{ "id": "acme" }] }))
+            .await
+            .status(),
+        400,
+        "ids are numeric"
+    );
+    assert_eq!(
+        put_owners(
+            &server,
+            json!({ "owners": [{ "id": ALLOWED, "cache": "yes" }] })
+        )
+        .await
+        .status(),
+        400,
+        "flags are booleans"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_flag_off_refuses_even_without_the_allowlist_and_artifacts_stay_opt_in() {
+    let server = TestServer::with(&[("MANAGEMENT_API_KEY", "secret")]).await;
+    put_owners(
+        &server,
+        json!({ "owners": [{ "id": OTHER, "cache": false, "artifacts": true }] }),
+    )
+    .await;
+    assert_eq!(
+        lookup(&server, &json!({ "repository_owner_id": OTHER }))
+            .await
+            .status(),
+        401,
+        "explicitly off"
+    );
+    assert_eq!(
+        lookup(&server, &json!({ "repository_owner_id": ALLOWED }))
+            .await
+            .status(),
+        200,
+        "unlisted owners are open without the allowlist"
+    );
+    let owners = &server.state.w3.owners;
+    assert!(owners.serves_artifacts(Some(OTHER)));
+    assert!(
+        !owners.serves_artifacts(Some(ALLOWED)),
+        "an open allowlist does not opt anyone into artifacts"
+    );
 }

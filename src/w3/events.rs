@@ -45,10 +45,14 @@ pub(crate) enum EventKind {
     LookupTimeout,
     /// A request was refused for its token or its owner.
     AuthRejected,
+    /// An artifact upload was finalized.
+    ArtifactUpload,
+    /// A download URL for an artifact was issued to a job.
+    ArtifactDownload,
 }
 
 impl EventKind {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::RestoreHit,
         Self::RestorePartial,
         Self::RestoreMiss,
@@ -56,6 +60,8 @@ impl EventKind {
         Self::SaveRejected,
         Self::LookupTimeout,
         Self::AuthRejected,
+        Self::ArtifactUpload,
+        Self::ArtifactDownload,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -67,6 +73,8 @@ impl EventKind {
             Self::SaveRejected => "save_rejected",
             Self::LookupTimeout => "lookup_timeout",
             Self::AuthRejected => "auth_rejected",
+            Self::ArtifactUpload => "artifact_upload",
+            Self::ArtifactDownload => "artifact_download",
         }
     }
 

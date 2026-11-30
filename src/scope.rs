@@ -94,6 +94,8 @@ struct Claims {
     run_id: Option<serde_json::Value>,
     job_id: Option<serde_json::Value>,
     runner_id: Option<serde_json::Value>,
+    /// Space separated scopes; `Actions.Results:<run>:<job>` ones grant artifacts.
+    scp: Option<serde_json::Value>,
 }
 
 impl Claims {
@@ -106,6 +108,39 @@ impl Claims {
             self.runner_id.as_ref(),
         )
     }
+}
+
+/// What a runtime token grants for artifacts: whose it is and which workflow run and job
+/// (backend ids) it was issued for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultsAccess {
+    pub(crate) context: TokenContext,
+    /// `(workflow_run_backend_id, workflow_job_run_backend_id)` of each `Actions.Results` scope.
+    pub(crate) runs: Vec<(String, String)>,
+}
+
+impl ResultsAccess {
+    /// Whether the token was issued for exactly this run and job.
+    pub(crate) fn covers(&self, run: &str, job: &str) -> bool {
+        !run.is_empty()
+            && !job.is_empty()
+            && self
+                .runs
+                .iter()
+                .any(|(granted_run, granted_job)| granted_run == run && granted_job == job)
+    }
+}
+
+/// The `(run, job)` pairs of the `Actions.Results:<run>:<job>` scopes in a `scp` claim.
+fn results_scopes(scp: &str) -> Vec<(String, String)> {
+    scp.split_whitespace()
+        .filter_map(|scope| {
+            let mut parts = scope.splitn(3, ':');
+            let (name, run, job) = (parts.next()?, parts.next()?, parts.next()?);
+            (name == "Actions.Results" && !run.is_empty() && !job.is_empty())
+                .then(|| (run.to_owned(), job.to_owned()))
+        })
+        .collect()
 }
 
 /// Matches the original server's OIDC and JWKS fetch timeout.
@@ -352,6 +387,31 @@ impl TokenVerifier {
             return Err(reject("Token does not contain repository id"));
         };
         Ok((CacheScope { scopes, repo_id }, context))
+    }
+
+    /// Verifies a request's runtime token for the artifact service: whose it is, and the runs it
+    /// was issued for. `None` for a missing or invalid token, which the caller hands to GitHub
+    /// to refuse. Unlike [`Self::cache_access`], cache scopes are not required.
+    pub(crate) async fn results_access(&self, headers: &HeaderMap) -> Option<ResultsAccess> {
+        let token = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))?;
+        let claims = self
+            .claims(token)
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(reason = rejection_reason(error), "invalid token");
+            })
+            .ok()?;
+        let runs = match &claims.scp {
+            Some(serde_json::Value::String(scp)) => results_scopes(scp),
+            _ => Vec::new(),
+        };
+        Some(ResultsAccess {
+            context: claims.context(),
+            runs,
+        })
     }
 }
 

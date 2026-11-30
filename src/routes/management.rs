@@ -37,7 +37,7 @@ use crate::config::Config;
 use crate::db::{CacheEntry, StorageLocation, cache_entries, storage_locations};
 use crate::error::Failure;
 use crate::storage::{CacheEntryMatch, CacheQuery, LocationDeletion};
-use crate::w3::{audit, routes as w3, usage};
+use crate::w3::{artifact_routes as artifacts, audit, routes as w3, usage};
 
 /// GitHub limits cache keys to 512 characters.
 const MAX_FILTER_VALUE_CHARS: usize = 512;
@@ -75,7 +75,7 @@ impl ApiError {
         }
     }
 
-    fn not_found(message: &str) -> Self {
+    pub(crate) fn not_found(message: &str) -> Self {
         Self {
             defined: true,
             ..Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
@@ -666,6 +666,9 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(w3::get_policies, w3::put_policies))
         .routes(routes!(w3::get_usage))
         .routes(routes!(w3::list_audit))
+        .routes(routes!(artifacts::list_artifacts))
+        .routes(routes!(artifacts::download_artifact))
+        .routes(routes!(artifacts::delete_artifact))
         .split_for_parts();
     openapi.info = InfoBuilder::new()
         .title("Cache Server Management API")

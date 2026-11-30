@@ -3,6 +3,8 @@
 //! Kept in one module tree, apart from upstream's, so that rebasing onto a new upstream release
 //! only touches the few call sites that hook into it.
 
+pub(crate) mod artifact_routes;
+pub(crate) mod artifacts;
 pub(crate) mod audit;
 mod auth;
 mod config;
