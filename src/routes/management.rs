@@ -15,9 +15,9 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use sea_orm::sea_query::{ExprTrait as _, Func};
+use sea_orm::sea_query::{Expr, ExprTrait as _, Func};
 use sea_orm::{
-    ColumnTrait as _, Condition, EntityTrait as _, PaginatorTrait as _, QueryFilter as _,
+    ColumnTrait as _, Condition, EntityTrait as _, Order, PaginatorTrait as _, QueryFilter as _,
     QueryOrder as _, QuerySelect as _, TransactionTrait as _,
 };
 use serde::de::DeserializeOwned;
@@ -332,7 +332,52 @@ struct MatchQuery {
 #[derive(Debug, Serialize, ToSchema)]
 struct CacheEntryPage {
     total: u64,
-    items: Vec<CacheEntry>,
+    items: Vec<CacheEntryItem>,
+}
+
+/// A cache entry as listed: its columns plus what the dashboard shows without a second lookup.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct CacheEntryItem {
+    #[serde(flatten)]
+    entry: CacheEntry,
+    /// Payload bytes of the stored data; `null` while it is unknown (not yet merged)
+    size_bytes: Option<i64>,
+    /// When the entry was last saved, in milliseconds since the epoch. Saving a key again
+    /// replaces its entry, so this is also when the current data was created.
+    created_at: i64,
+    /// The latest download of the entry's data, else its last save, in milliseconds
+    last_accessed_at: i64,
+}
+
+/// What to order a listing by.
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+enum SortField {
+    /// Last download, else last save
+    LastAccessed,
+    /// Payload bytes
+    Size,
+    /// When the entry was saved
+    Created,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum SortOrder {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+struct Sorting {
+    /// Order by `lastAccessed`, `size` or `created`; default newest save first. Ties and the
+    /// default break by id, so pages are stable.
+    sort: Option<SortField>,
+    /// `asc` or `desc` (default `desc`)
+    order: Option<SortOrder>,
 }
 
 /// Get cache entry
@@ -394,33 +439,68 @@ async fn match_cache_entry(
 /// List cache entries
 ///
 /// Retrieve a paginated list of cache entries, optionally filtered by key, version, scope,
-/// repository and owner, in a stable order (newest first, then by id).
+/// repository and owner, in a stable order (newest first by default, then by id). `sort` and
+/// `order` choose another; the `scope` filter takes an exact ref such as `refs/heads/main`. Items
+/// carry `sizeBytes`, `createdAt` and `lastAccessedAt` besides the entry's columns.
 #[utoipa::path(
     get,
     path = "/cache-entries",
     tag = "Cache Entries",
-    params(EntryFilter, Pagination),
+    params(EntryFilter, Sorting, Pagination),
     responses((status = 200, body = CacheEntryPage)),
 )]
 async fn list_cache_entries(
     State(state): State<AppState>,
     Query(filter): Query<EntryFilter>,
+    Query(sorting): Query<Sorting>,
     Query(pagination): Query<Pagination>,
 ) -> Result<Json<CacheEntryPage>, ApiError> {
     let items_per_page = u64::from(pagination.items_per_page.0);
     let page = u64::from(pagination.page.get());
     let db = &state.storage.db.pool;
     let entries = cache_entries::Entity::find().filter(filter.condition());
+    let order = match sorting.order {
+        Some(SortOrder::Asc) => Order::Asc,
+        Some(SortOrder::Desc) | None => Order::Desc,
+    };
+    let key: Expr = match sorting.sort {
+        None | Some(SortField::Created) => cache_entries::Column::UpdatedAt.into_expr(),
+        Some(SortField::Size) => Func::coalesce([
+            storage_locations::Column::SizeBytes.into_expr(),
+            Expr::val(0),
+        ])
+        .into(),
+        Some(SortField::LastAccessed) => Func::coalesce([
+            storage_locations::Column::LastDownloadedAt.into_expr(),
+            cache_entries::Column::UpdatedAt.into_expr(),
+        ])
+        .into(),
+    };
     // A total order, so that pages neither repeat nor skip entries.
-    let items = entries
+    let rows = entries
         .clone()
-        .order_by_desc(cache_entries::COLUMN.updated_at)
+        .find_also_related(storage_locations::Entity)
+        .order_by(key, order)
         .order_by_asc(cache_entries::COLUMN.id)
         .limit(items_per_page)
         .offset(page.saturating_sub(1).saturating_mul(items_per_page))
         .all(db)
         .await?;
     let total = entries.count(db).await?;
+    let items = rows
+        .into_iter()
+        .map(|(entry, location)| {
+            let downloaded = location
+                .as_ref()
+                .and_then(|location| location.last_downloaded_at);
+            CacheEntryItem {
+                size_bytes: location.and_then(|location| location.size_bytes),
+                created_at: entry.updated_at,
+                last_accessed_at: downloaded.unwrap_or(entry.updated_at),
+                entry,
+            }
+        })
+        .collect();
     Ok(Json(CacheEntryPage { total, items }))
 }
 
