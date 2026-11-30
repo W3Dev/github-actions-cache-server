@@ -1053,3 +1053,30 @@ async fn usage_counts_artifact_bytes_apart_from_the_cache() {
     let one = manage_json(&server, &format!("/usage?ownerId={OWNER}&repoId=456")).await;
     assert_eq!(one["totalArtifactBytes"], 50);
 }
+
+#[tokio::test]
+async fn artifacts_are_refused_once_their_bytes_reach_the_storage_budget() {
+    let server = TestServer::with(&[
+        ("MANAGEMENT_API_KEY", "secret"),
+        ("CACHE_MAX_SIZE_BYTES", "10"),
+    ])
+    .await;
+    let response = manage(
+        &server,
+        Method::PUT,
+        "/allowed-owners",
+        Some(json!({ "owners": [{ "id": OWNER, "artifacts": true }] })),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let job = Runner::default(&server);
+    job.save("first", &[7_u8; 12], 12).await;
+    let refused = job.create("second").await;
+    assert_eq!(refused.status(), 429);
+    assert_eq!(
+        refused.json::<serde_json::Value>().await.unwrap()["code"],
+        "resource_exhausted"
+    );
+    job.call("DeleteArtifact", json!({ "name": "first" })).await;
+    assert_eq!(job.create("second").await.status(), 200, "room again");
+}

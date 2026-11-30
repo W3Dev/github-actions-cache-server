@@ -28,6 +28,7 @@ use crate::w3::artifacts::{
     self, Artifact, Committed, MAX_ID_CHARS, MAX_NAME_CHARS, NewArtifact,
     SUPPORTED_REQUEST_VERSIONS,
 };
+use crate::w3::usage::{self, GroupBy};
 use crate::w3::{EventKind, NewEvent};
 
 /// Messages are a few hundred bytes; this only bounds what a client may make us buffer.
@@ -60,6 +61,10 @@ impl TwirpError {
 
     fn not_found(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", msg)
+    }
+
+    fn exhausted(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "resource_exhausted", msg)
     }
 
     fn conflict(msg: impl Into<String>) -> Self {
@@ -341,6 +346,19 @@ async fn create(
         // Expired but not yet cleaned up: it would hold the name for up to ten minutes.
         artifacts::remove(&state.storage, &existing).await?;
     }
+    // Artifacts are not evicted like cache entries, so their total is bounded by the storage
+    // budget: past it, new ones are refused until expiry or deletion frees room.
+    if let Some(budget) = state.config.cache_max_size_bytes {
+        let stored = usage::artifact_usage(&state.storage.db.pool, GroupBy::Owner, None, None)
+            .await?
+            .iter()
+            .fold(0_u64, |sum, group| sum.saturating_add(group.bytes));
+        if stored >= budget.get() {
+            return Err(TwirpError::exhausted(
+                "the artifact storage is full; delete artifacts or wait for them to expire",
+            ));
+        }
+    }
     let retention = state
         .w3
         .policies
@@ -434,6 +452,21 @@ async fn finalize(
         );
     }
     let created_ms = finished.upload.created_at;
+    // The expiry normally comes from the reservation; without it, the policy decides again.
+    let expires_at = if let Some(expires_at) = finished.upload.artifact_expires_at {
+        expires_at
+    } else {
+        let retention = state
+            .w3
+            .policies
+            .artifact_retention_days(
+                &state.storage.db,
+                access.context.owner_id.as_deref(),
+                scoped.repo_id,
+            )
+            .await?;
+        artifacts::expires_at(None, now_ms(), retention)
+    };
     let new = NewArtifact {
         owner_id: access.context.owner_id.clone(),
         repo_id: scoped.repo_id.to_owned(),
@@ -445,13 +478,7 @@ async fn finalize(
         digest: request
             .hash
             .filter(|hash| !hash.is_empty() && hash.len() <= 128),
-        expires_at: finished.upload.artifact_expires_at.unwrap_or_else(|| {
-            artifacts::expires_at(
-                None,
-                now_ms(),
-                crate::w3::policies::DEFAULT_ARTIFACT_RETENTION_DAYS,
-            )
-        }),
+        expires_at,
     };
     match artifacts::commit(&state.storage.db, &finished, new).await? {
         Committed::Created(artifact) => {
