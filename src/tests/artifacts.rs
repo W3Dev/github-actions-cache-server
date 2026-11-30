@@ -151,10 +151,22 @@ impl Runner {
     }
 
     /// The bytes of the artifact `name`, or the failing status.
+    /// Downloads like `@actions/artifact`: list, then ask for the URL with the ids the list gave
+    /// (the uploading job's, not this job's).
     async fn fetch(&self, name: &str) -> Result<Vec<u8>, u16> {
-        let response = self
-            .call("GetSignedArtifactURL", json!({ "name": name }))
-            .await;
+        let listed = self
+            .call("ListArtifacts", json!({ "name_filter": name }))
+            .await
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let mut request = self.ids();
+        if let Some(first) = listed["artifacts"].get(0) {
+            request["workflow_run_backend_id"] = first["workflow_run_backend_id"].clone();
+            request["workflow_job_run_backend_id"] = first["workflow_job_run_backend_id"].clone();
+        }
+        request["name"] = json!(name);
+        let response = self.call_with("GetSignedArtifactURL", &request).await;
         if response.status() != 200 {
             return Err(response.status().as_u16());
         }
@@ -349,13 +361,6 @@ async fn a_request_must_name_the_run_and_job_of_the_token() {
             }),
         ),
         (
-            "other job",
-            json!({
-                "workflow_run_backend_id": RUN,
-                "workflow_job_run_backend_id": "job-backend-9",
-            }),
-        ),
-        (
             "swapped",
             json!({ "workflow_run_backend_id": JOB, "workflow_job_run_backend_id": RUN }),
         ),
@@ -378,6 +383,29 @@ async fn a_request_must_name_the_run_and_job_of_the_token() {
                 "permission_denied"
             );
         }
+    }
+    // Creating and finalizing speak for the token's own job; the run-scoped calls accept the job
+    // that uploaded the artifact, which is how the real client addresses it from another job.
+    let foreign_job = json!({
+        "workflow_run_backend_id": RUN,
+        "workflow_job_run_backend_id": "job-backend-9",
+    });
+    for (method, extra) in [
+        ("CreateArtifact", json!({ "name": "evil", "version": 4 })),
+        ("FinalizeArtifact", json!({ "name": "mine", "size": "1" })),
+    ] {
+        let mut body = foreign_job.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response = job.call_with(method, &body).await;
+        assert_eq!(response.status(), 403, "{method} with another job");
+    }
+    for method in ["ListArtifacts", "GetSignedArtifactURL"] {
+        let mut body = foreign_job.clone();
+        body["name"] = json!("mine");
+        let response = job.call_with(method, &body).await;
+        assert_eq!(response.status(), 200, "{method} with the uploader's job");
     }
     let empty = job.call_with("ListArtifacts", &json!({})).await;
     assert_eq!(empty.status(), 400, "ids are required");
@@ -458,6 +486,11 @@ async fn bad_requests_are_refused_with_twirp_errors() {
         .call("CreateArtifact", json!({ "name": "a", "version": 3 }))
         .await;
     assert_eq!(wrong_version.status(), 400);
+    // toolkit 6.x announces version 7; it is accepted and stored as v4.
+    let v7 = job
+        .call("CreateArtifact", json!({ "name": "v7", "version": 7 }))
+        .await;
+    assert_eq!(v7.status(), 200);
     for name in ["", "a\nb"] {
         let response = job
             .call("CreateArtifact", json!({ "name": name, "version": 4 }))

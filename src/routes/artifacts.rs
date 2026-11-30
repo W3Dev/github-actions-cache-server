@@ -25,7 +25,8 @@ use crate::storage::{
     CreatedUpload, FinishedUpload, artifact_stream, discard_upload, finish_upload,
 };
 use crate::w3::artifacts::{
-    self, Artifact, Committed, MAX_ID_CHARS, MAX_NAME_CHARS, NewArtifact, VERSION,
+    self, Artifact, Committed, MAX_ID_CHARS, MAX_NAME_CHARS, NewArtifact,
+    SUPPORTED_REQUEST_VERSIONS,
 };
 use crate::w3::{EventKind, NewEvent};
 
@@ -186,10 +187,21 @@ struct Scoped<'a> {
 
 /// Checks the ids of a request against the token's `Actions.Results` scopes. A mismatch is
 /// refused and logged: the token is verified, so the event is evidence.
+///
+/// `Match::Job` (create, finalize) needs the run and the job to be the token's. `Match::Run` (list,
+/// signed URL, delete) needs the run only: the real client addresses an existing artifact with the
+/// job that uploaded it, which is not the downloading job's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Job,
+    Run,
+}
+
 fn scoped<'a>(
     state: &AppState,
     access: &'a ResultsAccess,
     ids: &'a Ids,
+    matching: Match,
 ) -> Result<Scoped<'a>, TwirpError> {
     let (run, job) = (
         ids.workflow_run_backend_id.as_str(),
@@ -210,7 +222,11 @@ fn scoped<'a>(
             "Token does not contain owner and repository ids",
         ));
     };
-    if !access.covers(run, job) {
+    let covered = match matching {
+        Match::Job => access.covers(run, job),
+        Match::Run => access.covers_run(run),
+    };
+    if !covered {
         state.w3.rejections.record(
             &state.w3.events,
             access.context.event(EventKind::AuthRejected),
@@ -298,11 +314,14 @@ async fn create(
     body: &[u8],
 ) -> Result<serde_json::Value, TwirpError> {
     let request: CreateRequest = parse(body)?;
-    let scoped = scoped(state, access, &request.ids)?;
+    let scoped = scoped(state, access, &request.ids, Match::Job)?;
     let name = artifact_name(&request.name)?;
-    if request.version != VERSION {
+    // `@actions/artifact` >= 6 announces version 7 (the revision that added `skipArchive`) for
+    // every upload; the bytes are still a zip unless the caller skipped the archive. Both are
+    // stored as v4 and served back unchanged.
+    if !SUPPORTED_REQUEST_VERSIONS.contains(&request.version) {
         return Err(TwirpError::invalid(format!(
-            "only artifact version {VERSION} is supported"
+            "only artifact versions {SUPPORTED_REQUEST_VERSIONS:?} are supported"
         )));
     }
     if let Some(existing) = artifacts::find(
@@ -376,7 +395,7 @@ async fn finalize(
     body: &[u8],
 ) -> Result<serde_json::Value, TwirpError> {
     let request: FinalizeRequest = parse(body)?;
-    let scoped = scoped(state, access, &request.ids)?;
+    let scoped = scoped(state, access, &request.ids, Match::Job)?;
     let name = artifact_name(&request.name)?;
     let identity = artifacts::upload_identity(
         access.context.owner_id.as_deref(),
@@ -485,7 +504,7 @@ async fn list(
     body: &[u8],
 ) -> Result<serde_json::Value, TwirpError> {
     let request: ListRequest = parse(body)?;
-    let scoped = scoped(state, access, &request.ids)?;
+    let scoped = scoped(state, access, &request.ids, Match::Run)?;
     let found = artifacts::of_run(
         &state.storage.db,
         scoped.owner_id,
@@ -524,7 +543,7 @@ async fn signed_url(
     body: &[u8],
 ) -> Result<serde_json::Value, TwirpError> {
     let request: NamedRequest = parse(body)?;
-    let scoped = scoped(state, access, &request.ids)?;
+    let scoped = scoped(state, access, &request.ids, Match::Run)?;
     let name = artifact_name(&request.name)?;
     let artifact = artifacts::find(
         &state.storage.db,
@@ -551,7 +570,7 @@ async fn delete(
     body: &[u8],
 ) -> Result<serde_json::Value, TwirpError> {
     let request: NamedRequest = parse(body)?;
-    let scoped = scoped(state, access, &request.ids)?;
+    let scoped = scoped(state, access, &request.ids, Match::Run)?;
     let name = artifact_name(&request.name)?;
     let artifact = artifacts::find(
         &state.storage.db,

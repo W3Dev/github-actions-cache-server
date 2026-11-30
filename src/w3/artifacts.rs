@@ -22,6 +22,8 @@ use crate::storage::{FinishedUpload, Storage, delete_artifact_folder};
 
 /// The only artifact version this server speaks.
 pub(crate) const VERSION: i32 = 4;
+/// Versions a `CreateArtifact` may announce: 4 (toolkit 2.x) and 7 (toolkit 6.x, `skipArchive`).
+pub(crate) const SUPPORTED_REQUEST_VERSIONS: [i32; 2] = [4, 7];
 /// Longest artifact name, in characters; the width of its column.
 pub(crate) const MAX_NAME_CHARS: usize = 255;
 /// Longest backend id, in characters.

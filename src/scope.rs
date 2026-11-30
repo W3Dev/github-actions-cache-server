@@ -120,6 +120,11 @@ pub(crate) struct ResultsAccess {
 }
 
 impl ResultsAccess {
+    /// Whether the token was issued for this run (any of its jobs).
+    pub(crate) fn covers_run(&self, run: &str) -> bool {
+        !run.is_empty() && self.runs.iter().any(|(granted_run, _)| granted_run == run)
+    }
+
     /// Whether the token was issued for exactly this run and job.
     pub(crate) fn covers(&self, run: &str, job: &str) -> bool {
         !run.is_empty()
