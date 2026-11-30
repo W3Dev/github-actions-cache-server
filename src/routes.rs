@@ -1,5 +1,6 @@
 //! HTTP routes and the state they share.
 
+pub(crate) mod artifacts;
 mod cache;
 pub(crate) mod management;
 mod passthrough;
@@ -8,7 +9,7 @@ mod transfer;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{any, get, put};
+use axum::routing::{any, get, post, put};
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::cleanup::Cleanup;
@@ -47,6 +48,11 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/upload/{upload_id}", put(transfer::upload))
         .route("/download/{location_id}", any(transfer::download))
+        .route("/artifact-download/{download_id}", get(artifacts::download))
+        .route(
+            "/twirp/github.actions.results.api.v1.ArtifactService/{method}",
+            post(artifacts::twirp),
+        )
         .nest("/management-api", management::router(&state.config))
         .fallback(passthrough::forward)
         .with_state(state.clone())

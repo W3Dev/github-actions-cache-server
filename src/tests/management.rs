@@ -225,3 +225,95 @@ async fn deleting_an_unknown_entry_is_a_404_without_an_audit_row() {
     assert_eq!(again.status(), 404, "deleting twice is not found");
     assert_eq!(audit().await, 1, "and adds no row");
 }
+
+#[tokio::test]
+async fn listing_reports_size_and_times_and_sorts_and_filters_by_ref() {
+    use crate::db::StorageLocation;
+    let server = TestServer::with(&[("MANAGEMENT_API_KEY", "secret")]).await;
+    // (key, scope, size, saved at, last downloaded at)
+    let seeds = [
+        ("small-old", "refs/heads/main", Some(10), 1000, Some(9000)),
+        ("big-mid", "refs/heads/main", Some(500), 2000, None),
+        ("mid-new", "refs/pull/7/merge", Some(100), 3000, Some(2500)),
+        ("unmerged", "refs/pull/7/merge", None, 4000, None),
+    ];
+    for (key, scope, size, saved, downloaded) in seeds {
+        let location = StorageLocation {
+            size_bytes: size,
+            last_downloaded_at: downloaded,
+            ..unmerged_location(&format!("list-{key}"))
+        };
+        insert_location(server.db(), &location).await;
+        let entry = CacheEntry {
+            scope: scope.to_owned(),
+            ..entry(key, &location.id, saved)
+        };
+        insert_entry(server.db(), &entry).await;
+    }
+    let http = reqwest::Client::new();
+    let list = |query: &'static str| {
+        let http = http.clone();
+        let url = format!("{}/management-api/cache-entries{query}", server.url);
+        async move {
+            let page: serde_json::Value = http
+                .get(url)
+                .header("x-api-key", "secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            page
+        }
+    };
+    let keys = |page: &serde_json::Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let default = list("").await;
+    assert_eq!(
+        keys(&default),
+        ["unmerged", "mid-new", "big-mid", "small-old"],
+        "default order is unchanged: newest save first"
+    );
+    let first = &default["items"][3];
+    assert_eq!(first["sizeBytes"], 10);
+    assert_eq!(first["createdAt"], 1000);
+    assert_eq!(first["lastAccessedAt"], 9000, "a download counts");
+    assert_eq!(first["updatedAt"], 1000, "existing fields stay");
+    assert!(default["items"][0]["sizeBytes"].is_null(), "unmerged size");
+    assert_eq!(default["items"][0]["lastAccessedAt"], 4000, "else the save");
+
+    assert_eq!(
+        keys(&list("?sort=lastAccessed").await),
+        ["small-old", "unmerged", "mid-new", "big-mid"].map(String::from),
+        "last accessed, descending"
+    );
+    assert_eq!(
+        keys(&list("?sort=size&order=asc").await),
+        ["unmerged", "small-old", "mid-new", "big-mid"].map(String::from)
+    );
+    assert_eq!(
+        keys(&list("?sort=created&order=asc").await),
+        ["small-old", "big-mid", "mid-new", "unmerged"].map(String::from)
+    );
+    let main = list("?scope=refs/heads/main&sort=size").await;
+    assert_eq!(keys(&main), ["big-mid", "small-old"].map(String::from));
+    assert_eq!(main["total"], 2, "the scope is an exact filter");
+    let bad = http
+        .get(format!(
+            "{}/management-api/cache-entries?sort=nope",
+            server.url
+        ))
+        .header("x-api-key", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400, "unknown sort field");
+}

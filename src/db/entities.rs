@@ -99,6 +99,8 @@ pub(crate) mod uploads {
         pub(crate) capability_hash: Option<String>,
         /// Numeric id of the organization that reserved it.
         pub(crate) owner_id: Option<String>,
+        /// For the upload of an artifact: when it expires, in milliseconds since the Unix epoch.
+        pub(crate) artifact_expires_at: Option<i64>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

@@ -4,7 +4,7 @@
     reason = "utoipa's path macro qualifies `params(...)` types"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -18,6 +18,7 @@ use super::audit;
 use super::config::is_owner_id;
 use super::entities::events;
 use super::events::EventKind;
+use super::owners::OwnerFeatures;
 use super::policies::{self, Policy, ShareMode};
 use super::usage::{self, GroupBy};
 use crate::routes::AppState;
@@ -49,28 +50,73 @@ impl<'de> Deserialize<'de> for OwnerId {
     }
 }
 
+/// An owner and what it may use; a missing flag is off, except `cache`, which is on.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnerInput {
+    /// Numeric organization id (`repository_owner_id`)
+    #[schema(value_type = String)]
+    id: OwnerId,
+    /// Serve the owner's cache requests (default `true`)
+    #[serde(default = "enabled")]
+    cache: bool,
+    /// Serve the owner's artifact requests here instead of GitHub (default `false`)
+    #[serde(default)]
+    artifacts: bool,
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+/// Either list may be given, or both; `ownerIds` is the original form and means cache only.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AllowedOwnersUpdate {
-    /// Numeric organization ids (`repository_owner_id`); replaces the stored list.
-    #[schema(value_type = Vec<String>)]
-    owner_ids: Vec<OwnerId>,
+    /// Numeric organization ids (`repository_owner_id`) that may use the cache and nothing else.
+    /// Replaces the stored list together with `owners`; an id in both takes its flags from
+    /// `owners`.
+    #[schema(value_type = Option<Vec<String>>)]
+    owner_ids: Option<Vec<OwnerId>>,
+    /// Owners with a flag per feature.
+    owners: Option<Vec<OwnerInput>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnerView {
+    id: String,
+    cache: bool,
+    artifacts: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AllowedOwners {
-    /// Ids stored in the database through this API.
+    /// Ids stored in the database through this API, whatever their flags. A client that edits
+    /// this list and writes it back through `ownerIds` resets every flag to cache only; use
+    /// `owners` to keep them.
     owner_ids: Vec<String>,
-    /// Ids from `ALLOWED_OWNER_IDS`, which this API cannot change.
+    /// The stored owners with their flags.
+    owners: Vec<OwnerView>,
+    /// Ids from `ALLOWED_OWNER_IDS`, which this API cannot change; they may use the cache.
     env_owner_ids: Vec<String>,
-    /// Whether `REQUIRE_OWNER_ALLOWLIST` enforces the union of both lists.
+    /// Whether `REQUIRE_OWNER_ALLOWLIST` enforces the union of both lists for the cache.
     enforced: bool,
 }
 
 fn allowed_owners(state: &AppState) -> Json<AllowedOwners> {
+    let owners = state.w3.owners.stored();
     Json(AllowedOwners {
-        owner_ids: state.w3.owners.stored(),
+        owner_ids: owners.iter().map(|(id, _)| id.clone()).collect(),
+        owners: owners
+            .into_iter()
+            .map(|(id, features)| OwnerView {
+                id,
+                cache: features.cache,
+                artifacts: features.artifacts,
+            })
+            .collect(),
         env_owner_ids: state.w3.owners.env_ids(),
         enforced: state.w3.owners.required(),
     })
@@ -78,8 +124,11 @@ fn allowed_owners(state: &AppState) -> Json<AllowedOwners> {
 
 /// Get allowed owners
 ///
-/// The organizations allowed to use the cache when `REQUIRE_OWNER_ALLOWLIST` is on: the stored
-/// ids, and separately those from `ALLOWED_OWNER_IDS`.
+/// The organizations the server knows: the stored ones with their `cache` and `artifacts` flags,
+/// and separately the ids from `ALLOWED_OWNER_IDS`. `cache` matters when `REQUIRE_OWNER_ALLOWLIST`
+/// is on, and refuses an owner with `false` even when it is off. `artifacts` is opt-in: only an
+/// owner listed with `true` has its artifacts stored here; every other owner's artifact requests
+/// go to GitHub.
 #[utoipa::path(
     get,
     path = "/allowed-owners",
@@ -92,8 +141,9 @@ pub(crate) async fn get_allowed_owners(State(state): State<AppState>) -> Json<Al
 
 /// Replace allowed owners
 ///
-/// Replaces the stored list of organization ids. Takes effect immediately in this process and
-/// survives restarts; ids from `ALLOWED_OWNER_IDS` stay allowed regardless.
+/// Replaces the stored owners. Takes effect immediately in this process and survives restarts;
+/// ids from `ALLOWED_OWNER_IDS` stay allowed regardless. Give `owners` (with flags), `ownerIds`
+/// (cache only), or both, at least one of them.
 #[utoipa::path(
     put,
     path = "/allowed-owners",
@@ -108,13 +158,38 @@ pub(crate) async fn put_allowed_owners(
 ) -> Result<Json<AllowedOwners>, ApiError> {
     let update: AllowedOwnersUpdate = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?;
-    let owner_ids: BTreeSet<String> = update.owner_ids.into_iter().map(|id| id.0).collect();
-    let filter = serde_json::json!({ "ownerIds": owner_ids });
-    state
-        .w3
-        .owners
-        .replace(&state.storage.db, owner_ids)
-        .await?;
+    if update.owner_ids.is_none() && update.owners.is_none() {
+        return Err(ApiError::bad_request(
+            "Input validation failed: give `owners` or `ownerIds`",
+        ));
+    }
+    let mut owners: BTreeMap<String, OwnerFeatures> = update
+        .owner_ids
+        .into_iter()
+        .flatten()
+        .map(|id| (id.0, OwnerFeatures::CACHE_ONLY))
+        .collect();
+    for owner in update.owners.into_iter().flatten() {
+        owners.insert(
+            owner.id.0,
+            OwnerFeatures {
+                cache: owner.cache,
+                artifacts: owner.artifacts,
+            },
+        );
+    }
+    let filter = serde_json::json!({
+        "ownerIds": owners.keys().collect::<Vec<_>>(),
+        "owners": owners
+            .iter()
+            .map(|(id, features)| serde_json::json!({
+                "id": id,
+                "cache": features.cache,
+                "artifacts": features.artifacts,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    state.w3.owners.replace(&state.storage.db, owners).await?;
     audit::record(
         &state.storage.db.pool,
         &audit::actor(actor_header(&headers)),
@@ -326,6 +401,8 @@ pub(crate) struct PolicyInput {
     /// Whether restores may fall back to other repositories of the organization, see
     /// `PolicyView`
     share_across_repos: Option<ShareMode>,
+    /// Days a self-hosted artifact is kept at most, see `PolicyView`
+    artifact_retention_days: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -353,6 +430,11 @@ pub(crate) struct PolicyView {
     /// saved from their default branch (`default-branch`). `null` defers to a less specific
     /// policy; without any, `off`. Never crosses organizations.
     share_across_repos: Option<ShareMode>,
+    /// Days a self-hosted artifact is kept at most: the expiry its upload asks for is capped at
+    /// this long after the upload, and an upload that asks for none gets this long. `null`
+    /// defers to a less specific policy; without any, 30. Applies to artifacts uploaded after
+    /// the change; the cache's other limits never touch artifacts.
+    artifact_retention_days: Option<i64>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -372,6 +454,7 @@ fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
                 pr_scope_ttl_hours: policy.pr_scope_ttl_hours,
                 idle_ttl_days: policy.idle_ttl_days,
                 share_across_repos: policy.share_across_repos,
+                artifact_retention_days: policy.artifact_retention_days,
             })
             .collect(),
     })
@@ -423,6 +506,7 @@ pub(crate) async fn put_policies(
             pr_scope_ttl_hours: item.pr_scope_ttl_hours,
             idle_ttl_days: item.idle_ttl_days,
             share_across_repos: item.share_across_repos,
+            artifact_retention_days: item.artifact_retention_days,
         })
         .collect();
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
@@ -477,8 +561,15 @@ pub(crate) struct UsageItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
     entries: u64,
-    /// Recorded payload bytes; entries sharing a storage location each count its size
+    /// Recorded payload bytes; entries sharing a storage location each count its size. Never
+    /// includes artifacts.
     bytes: u64,
+    /// Self-hosted artifacts of the group; present when grouping by `owner` or `repo`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifacts: Option<u64>,
+    /// Bytes of those artifacts, counted apart from `bytes`; present with `artifacts`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_bytes: Option<u64>,
     /// Latest download of the group's data, else latest save; milliseconds since the Unix epoch
     last_accessed_at: Option<i64>,
 }
@@ -490,13 +581,16 @@ pub(crate) struct UsageReport {
     items: Vec<UsageItem>,
     /// Sum of `bytes` over `items`
     total_bytes: u64,
+    /// Sum of `artifactBytes` over `items`; 0 when grouping by `scope`
+    total_artifact_bytes: u64,
 }
 
 /// Get usage
 ///
 /// Entries, bytes and last access per owner, repository or scope, optionally for one owner or
 /// repository. Bytes are the sizes recorded at upload, not the disk used, which temporarily
-/// doubles while an entry's parts and merged object coexist.
+/// doubles while an entry's parts and merged object coexist. Self-hosted artifacts are counted
+/// apart (`artifacts`, `artifactBytes`) when grouping by owner or repository.
 #[utoipa::path(
     get,
     path = "/usage",
@@ -513,28 +607,68 @@ pub(crate) async fn get_usage(
         UsageGroupBy::Repo => GroupBy::Repo,
         UsageGroupBy::Scope => GroupBy::Scope,
     };
-    let groups = usage::usage(
-        &state.storage.db.pool,
-        group_by,
-        query.owner_id.as_deref().filter(|id| !id.is_empty()),
-        query.repo_id.as_deref().filter(|id| !id.is_empty()),
-    )
-    .await?;
+    let owner = query.owner_id.as_deref().filter(|id| !id.is_empty());
+    let repo = query.repo_id.as_deref().filter(|id| !id.is_empty());
+    let groups = usage::usage(&state.storage.db.pool, group_by, owner, repo).await?;
     let total_bytes = groups.iter().map(|group| group.bytes).sum();
+    let mut items: Vec<UsageItem> = groups
+        .into_iter()
+        .map(|group| UsageItem {
+            owner_id: group.owner_id,
+            repo_id: group.repo_id,
+            scope: group.scope,
+            entries: group.entries,
+            bytes: group.bytes,
+            artifacts: None,
+            artifact_bytes: None,
+            last_accessed_at: group.last_accessed_at,
+        })
+        .collect();
+    if group_by != GroupBy::Scope {
+        let artifacts =
+            usage::artifact_usage(&state.storage.db.pool, group_by, owner, repo).await?;
+        add_artifacts(&mut items, artifacts);
+    }
+    let total_artifact_bytes = items
+        .iter()
+        .filter_map(|item| item.artifact_bytes)
+        .fold(0, u64::saturating_add);
     Ok(Json(UsageReport {
-        items: groups
-            .into_iter()
-            .map(|group| UsageItem {
-                owner_id: group.owner_id,
-                repo_id: group.repo_id,
-                scope: group.scope,
-                entries: group.entries,
-                bytes: group.bytes,
-                last_accessed_at: group.last_accessed_at,
-            })
-            .collect(),
+        items,
         total_bytes,
+        total_artifact_bytes,
     }))
+}
+
+/// Puts each group's artifacts next to its cache entries; owners and repositories that have only
+/// artifacts get an item of their own.
+fn add_artifacts(items: &mut Vec<UsageItem>, artifacts: Vec<usage::ArtifactGroup>) {
+    let mut stored: BTreeMap<(Option<String>, Option<String>), (u64, u64)> = artifacts
+        .into_iter()
+        .map(|group| {
+            (
+                (group.owner_id, group.repo_id),
+                (group.artifacts, group.bytes),
+            )
+        })
+        .collect();
+    for item in items.iter_mut() {
+        let (count, bytes) = stored
+            .remove(&(item.owner_id.clone(), item.repo_id.clone()))
+            .unwrap_or_default();
+        item.artifacts = Some(count);
+        item.artifact_bytes = Some(bytes);
+    }
+    items.extend(stored.into_iter().map(|(key, (count, bytes))| UsageItem {
+        owner_id: key.0,
+        repo_id: key.1,
+        scope: None,
+        entries: 0,
+        bytes: 0,
+        artifacts: Some(count),
+        artifact_bytes: Some(bytes),
+        last_accessed_at: None,
+    }));
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -553,9 +687,9 @@ pub(crate) struct AuditItem {
     at: i64,
     /// The `x-actor` header, default `api`
     actor: String,
-    /// `delete_cache_entries`, `delete_cache_entry`, `delete_storage_location`, `put_policies`,
-    /// `put_allowed_owners`, or `policy_eviction` (one row per cleanup run that evicted entries
-    /// by policy, actor `cleanup`)
+    /// `delete_cache_entries`, `delete_cache_entry`, `delete_storage_location`, `delete_artifact`,
+    /// `put_policies`, `put_allowed_owners`, or `policy_eviction` (one row per cleanup run that
+    /// evicted entries by policy, actor `cleanup`)
     action: String,
     /// The filters given, as an object (`{"id": ...}` for a single entry); the new list for
     /// `put_*`; reasons and counts for `policy_eviction`. `{"truncated": true, ...}` if it was

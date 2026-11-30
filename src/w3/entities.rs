@@ -16,6 +16,10 @@ pub(crate) mod allowed_owners {
         #[sea_orm(primary_key, auto_increment = false)]
         pub(crate) owner_id: String,
         pub(crate) added_at: i64,
+        /// Whether the owner's cache requests are served.
+        pub(crate) cache: bool,
+        /// Whether the owner's artifact requests are served here instead of by GitHub.
+        pub(crate) artifacts: bool,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -71,6 +75,8 @@ pub(crate) mod policies {
         pub(crate) idle_ttl_days: Option<i64>,
         /// `off`, `default-branch` or `all`.
         pub(crate) share_across_repos: Option<String>,
+        /// Days a self-hosted artifact is kept at most.
+        pub(crate) artifact_retention_days: Option<i64>,
         pub(crate) updated_at: i64,
     }
 
@@ -95,6 +101,44 @@ pub(crate) mod audit {
         pub(crate) filter: String,
         pub(crate) deleted_entries: i64,
         pub(crate) deleted_bytes: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod artifacts {
+    use sea_orm::entity::prelude::*;
+
+    /// A finalized self-hosted artifact, scoped to the repository and workflow run that made it.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_artifacts", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key)]
+        pub(crate) id: i64,
+        /// SHA-256 of the repository, run and name; unique, so that a name is used once per run.
+        pub(crate) key_hash: String,
+        pub(crate) owner_id: Option<String>,
+        pub(crate) repo_id: String,
+        /// `workflow_run_backend_id`
+        pub(crate) run_backend_id: String,
+        /// `workflow_job_run_backend_id` of the job that uploaded it.
+        pub(crate) job_backend_id: String,
+        /// The token's `run_id`, which the dashboard and GitHub's URLs use.
+        pub(crate) run_id: Option<String>,
+        pub(crate) job_id: Option<String>,
+        pub(crate) name: String,
+        pub(crate) version: i32,
+        pub(crate) size_bytes: i64,
+        /// `sha256:<hex>` as the uploader sent it.
+        pub(crate) digest: Option<String>,
+        pub(crate) folder_name: String,
+        pub(crate) part_count: i32,
+        /// The secret in the artifact's download URL.
+        pub(crate) download_id: String,
+        /// Milliseconds since the Unix epoch.
+        pub(crate) created_at: i64,
+        pub(crate) expires_at: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

@@ -1,6 +1,7 @@
 //! Cache data lifecycle: uploads, matching, downloads, merges and capacity-based eviction.
 
 mod adapter;
+mod artifacts;
 mod filesystem;
 mod leases;
 mod lifecycle;
@@ -35,6 +36,9 @@ pub(crate) use self::adapter::{
     UploadKind,
 };
 use self::adapter::{ReadError, clamp_range};
+pub(crate) use self::artifacts::{
+    FinishedUpload, artifact_stream, delete_artifact_folder, discard_upload, finish_upload,
+};
 use self::leases::{
     DIRECT_DOWNLOAD_LEASE_MARGIN, LEASE_DURATION, LEASE_RENEWAL, acquire_merge_lease,
     create_reader_lease, deadline, release_merge_lease, release_reader_lease, renew_merge_lease,
@@ -760,6 +764,41 @@ impl Storage {
             .map(|(upload, _size_bytes)| upload))
     }
 
+    /// The part count and total bytes of an upload whose every Part arrived; an upload that is
+    /// incomplete is abandoned and reported as a failure.
+    async fn verified_parts(&self, upload: &Upload) -> Result<(i32, i64)> {
+        if upload.finished_part_upload_count == 0 {
+            return Err(self
+                .abandon_upload(upload, "No parts have been uploaded".to_owned())
+                .await);
+        }
+        if upload.started_part_upload_count != upload.finished_part_upload_count {
+            let reason = format!(
+                "Not all parts have been uploaded (only {} of {} parts uploaded)",
+                upload.finished_part_upload_count, upload.started_part_upload_count
+            );
+            return Err(self.abandon_upload(upload, reason).await);
+        }
+        let parts = self
+            .adapter
+            .list_folder(&parts_folder(&upload.folder_name))
+            .await?;
+        let part_count = i32::try_from(parts.len()).unwrap_or(i32::MAX);
+        if part_count != upload.finished_part_upload_count {
+            let reason = format!(
+                "Uploaded part count does not match actual part count in storage (expected {} but \
+                 found {part_count})",
+                upload.finished_part_upload_count
+            );
+            return Err(self.abandon_upload(upload, reason).await);
+        }
+        let size_bytes = parts
+            .values()
+            .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
+        let size_bytes = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+        Ok((part_count, size_bytes))
+    }
+
     /// Completes an upload and returns it with the bytes of its payload.
     pub(crate) async fn complete_upload_sized(
         &self,
@@ -776,35 +815,7 @@ impl Storage {
         let Some(upload) = upload else {
             return Ok(None);
         };
-        if upload.finished_part_upload_count == 0 {
-            return Err(self
-                .abandon_upload(&upload, "No parts have been uploaded".to_owned())
-                .await);
-        }
-        if upload.started_part_upload_count != upload.finished_part_upload_count {
-            let reason = format!(
-                "Not all parts have been uploaded (only {} of {} parts uploaded)",
-                upload.finished_part_upload_count, upload.started_part_upload_count
-            );
-            return Err(self.abandon_upload(&upload, reason).await);
-        }
-        let parts = self
-            .adapter
-            .list_folder(&parts_folder(&upload.folder_name))
-            .await?;
-        let part_count = i32::try_from(parts.len()).unwrap_or(i32::MAX);
-        if part_count != upload.finished_part_upload_count {
-            let reason = format!(
-                "Uploaded part count does not match actual part count in storage (expected {} but \
-                 found {part_count})",
-                upload.finished_part_upload_count
-            );
-            return Err(self.abandon_upload(&upload, reason).await);
-        }
-        let size_bytes = parts
-            .values()
-            .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
-        let size_bytes = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+        let (part_count, size_bytes) = self.verified_parts(&upload).await?;
         let location = StorageLocation {
             id: uuid::Uuid::new_v4().to_string(),
             folder_name: upload.folder_name.clone(),
