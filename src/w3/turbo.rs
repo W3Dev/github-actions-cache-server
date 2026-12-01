@@ -3,10 +3,10 @@
 //! Tenancy comes from the token only: every query filters on the token's owner, and the bytes of
 //! an artifact live under `turbo/<ownerId>/<hash>/blob`. `teamId` and `slug` are ignored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::Json;
 use axum::body::Body;
@@ -29,7 +29,7 @@ use super::turbo_auth::{Mode, TokenError, TurboToken, TurboVerifier, bearer};
 use super::turbo_store::{self, Limits};
 use crate::db::now_ms;
 use crate::routes::AppState;
-use crate::storage::{ReadError, UploadKind};
+use crate::storage::{Extent, ReadError, UploadKind};
 
 /// Longest hash accepted, in bytes; turbo's are 16 hex digits.
 const MAX_HASH_BYTES: usize = 128;
@@ -52,6 +52,9 @@ pub(crate) struct Turbo {
     pub(crate) max_bytes: u64,
     /// One eviction pass at a time, so that concurrent uploads do not evict the same rows twice.
     evicting: tokio::sync::Mutex<()>,
+    /// One upload per artifact at a time, so that the blob and its row always describe the same
+    /// bytes. Entries die with their last holder and are pruned on the next acquisition.
+    uploading: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Turbo {
@@ -65,9 +68,37 @@ impl Turbo {
             max_artifact_bytes: config.turbo_max_artifact_bytes,
             max_bytes: config.turbo_max_bytes,
             evicting: tokio::sync::Mutex::new(()),
+            uploading: Mutex::new(HashMap::new()),
         }
     }
+
+    /// Waits for any other upload of the same artifact; the lock is held as long as the guard.
+    async fn lock_upload(&self, owner_id: &str, hash: &str) -> UploadGuard {
+        let lock = {
+            let mut uploading = self
+                .uploading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            uploading.retain(|_key, lock| lock.strong_count() > 0);
+            let key = format!("{owner_id}/{hash}");
+            uploading
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    uploading.insert(key, Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        UploadGuard(lock.lock_owned().await)
+    }
 }
+
+/// Held while an artifact is being stored.
+#[must_use]
+struct UploadGuard(
+    #[expect(dead_code, reason = "held for its drop")] tokio::sync::OwnedMutexGuard<()>,
+);
 
 /// The top-level storage folder of every turbo artifact.
 pub(crate) const STORAGE_ROOT: &str = "turbo";
@@ -297,6 +328,13 @@ async fn get_artifact(
     touch(&state, &row).await;
     let mut response = Response::new(Body::from_stream(download.stream));
     artifact_headers(&mut response, &row);
+    // The length of the bytes being sent, not the row's: the two agree unless a write was cut
+    // short, and a wrong Content-Length hangs or truncates turbo's download.
+    if let Extent::Whole { size } = download.extent {
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(size));
+    }
     response
 }
 
@@ -485,6 +523,7 @@ async fn put_artifact(
         return over_limit();
     }
 
+    let _upload = state.w3.turbo.lock_upload(&token.owner_id, &hash).await;
     let Some((hasher, size)) =
         (match receive(&state, &token, &hash, body, announced, ceiling.min(room)).await {
             Ok(received) => received,
@@ -520,6 +559,13 @@ async fn put_artifact(
         .exec_without_returning(&state.storage.db.pool)
         .await;
     if let Err(failure) = stored {
+        // The blob is already in place; a row left from an earlier upload would describe other
+        // bytes. A miss is the honest answer until the next upload.
+        drop(
+            table::Entity::delete_by_id((token.owner_id.clone(), hash.clone()))
+                .exec(&state.storage.db.pool)
+                .await,
+        );
         return internal(failure);
     }
     state.metrics.record_turbo("put");
