@@ -163,8 +163,17 @@ fn kid_selects_the_key() {
         Err(TokenError::Invalid),
         "kid current does not fall back to previous"
     );
+    let other = mint_with(&claims(), &secret('b'), Some("other"), Algorithm::HS256);
+    assert!(
+        verifier().verify(&other).is_ok(),
+        "another kid is the previous key"
+    );
     let unknown = mint_with(&claims(), &secret('a'), Some("other"), Algorithm::HS256);
-    assert_eq!(verifier().verify(&unknown), Err(TokenError::Invalid));
+    assert_eq!(
+        verifier().verify(&unknown),
+        Err(TokenError::Invalid),
+        "another kid does not reach the current key"
+    );
 }
 
 #[test]

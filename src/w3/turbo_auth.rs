@@ -131,8 +131,9 @@ impl TurboVerifier {
         let keys: Vec<&DecodingKey> = match header.kid.as_deref() {
             None => self.current.iter().chain(self.previous.iter()).collect(),
             Some("current") => self.current.iter().collect(),
-            Some("previous") => self.previous.iter().collect(),
-            Some(_) => return Err(TokenError::Invalid),
+            // Any other kid names a key that was current once: the previous one. The signature
+            // decides.
+            Some(_) => self.previous.iter().collect(),
         };
         if self.current.is_none() && self.previous.is_none() {
             return Err(TokenError::NoKey);
