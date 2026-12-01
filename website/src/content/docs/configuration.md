@@ -41,6 +41,7 @@ The server refuses to start on invalid configuration. A missing required value o
 | [`TURBO_TOKEN_SECRET`](#turborepo-remote-cache) | none |
 | [`TURBO_TOKEN_SECRET_PREVIOUS`](#turborepo-remote-cache) | none |
 | [`TURBO_MAX_ARTIFACT_BYTES`](#turborepo-remote-cache) | `2147483648` |
+| [`TURBO_MAX_BYTES`](#turborepo-remote-cache) | `42949672960` |
 
 ## Server
 
@@ -277,6 +278,9 @@ Off unless `TURBO_ENABLED=true`; off, every path under `/v8` answers 404. Turnin
 - `Authorization: Bearer <jwt>`: an HS256 token with `iss` `zr-dashboard`, `aud` `zr-turbo`, `own` (numeric owner id), `mode` (`rw` or `ro`), `exp`, `ep` (the owner's epoch) and optionally `repo`, `lease` and `run`. The header `kid` (`current` or `previous`) picks `TURBO_TOKEN_SECRET` or `TURBO_TOKEN_SECRET_PREVIOUS`; without a `kid` both are tried. To rotate a key, move it to `..._PREVIOUS`, set a new `TURBO_TOKEN_SECRET`, and remove the old one when its tokens have expired.
 - Answers: `401` for a missing, malformed, wrongly signed or expired token; `403` with `remote_caching_disabled` for an owner without the flag or a token of a revoked epoch (turbo stops asking for the rest of its run); `403` with `forbidden` for a `PUT` with a `ro` token; `404` for an unknown hash; `413` above `TURBO_MAX_ARTIFACT_BYTES` (default 2 GiB).
 - `POST /management-api/turbo/revoke` with `{"ownerId":"174719341"}` raises the owner's `turboEpoch` and returns it; tokens minted for an older epoch are refused. `PUT /allowed-owners` keeps the epoch.
+- Limits: `TURBO_MAX_BYTES` (default 40 GiB) is what all turbo artifacts may occupy together, and the policy field `turboMaxBytes` (default 30 GiB) what one organization may (set per owner, or in the global policy; policies naming a repository do not apply). An upload that cannot fit is refused with `403` and `remote_caching_over_limit`; otherwise the least recently read artifacts (of the organization, then of everyone) are evicted after each upload, and again by the scheduled policy cleanup. `turboIdleTtlDays` (default 14) expires artifacts that were not read for that long, `turboUntrustedTtlDays` (default 3) those written by a token with the optional claim `"trusted": false`. The trust bit is stored per artifact; artifacts of untrusted tokens are readable like any other. Turbo's bytes count towards `CACHE_MAX_SIZE_BYTES` when it is set.
+- Observability: events `turbo_hit`, `turbo_miss` (a `GET` and each hash of a batch query; `HEAD` is not logged), `turbo_put` and `turbo_rejected` (`scope` is the reason: `bad_token`, `flag_off`, `epoch`, `read_only`, `over_limit`, `too_large`) in `GET /management-api/events`; metrics `turbo_requests_total{result}`, `turbo_stored_bytes`, `turbo_put_bytes_total`, `turbo_auth_failures_total` and `turbo_analytics_events_total` (no tenant labels). `GET /management-api/turbo/usage?ownerId=&top=` lists artifacts, bytes, cap and the last 24 hours per organization. `DELETE /management-api/turbo/artifacts?ownerId=&olderThanDays=&all=&dryRun=` deletes (dry run unless `dryRun=false`; audited as `purge_turbo_artifacts`).
+- `scripts/turbo-smoke.sh` drives a real `turbo` binary against a server (`SERVER_BIN=<binary>` starts a throwaway one): miss, upload, remote hit, partial hit, read-only token, bad, expired and revoked tokens, and an unreachable server.
 
 ### Policies
 
