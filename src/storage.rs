@@ -917,7 +917,10 @@ impl Storage {
         let mut usage = if let Some(usage) = filesystem_usage {
             usage.used_bytes
         } else {
-            u64::try_from(self.db.stored_bytes().await?).unwrap_or(0)
+            // Turbo artifacts share the volume but are not storage locations.
+            u64::try_from(self.db.stored_bytes().await?)
+                .unwrap_or(0)
+                .saturating_add(crate::w3::turbo_store::stored_bytes(&self.db, None).await?)
         };
         if budget == 0 || usage <= budget {
             return Ok(());

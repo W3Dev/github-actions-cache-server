@@ -16,6 +16,8 @@ pub(crate) mod policies;
 pub(crate) mod routes;
 pub(crate) mod turbo;
 pub(crate) mod turbo_auth;
+pub(crate) mod turbo_routes;
+pub(crate) mod turbo_store;
 pub(crate) mod usage;
 
 use std::sync::Arc;

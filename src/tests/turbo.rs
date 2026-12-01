@@ -455,3 +455,473 @@ async fn orphan_cleanup_keeps_turbo_artifacts() {
     assert!(failures.is_empty());
     assert_eq!(get(&server, &rw, "keep").await.status(), 200, "still there");
 }
+
+// Quota, eviction, lifetimes, events, usage, purge and metrics.
+
+use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+
+use crate::w3::entities::turbo_artifacts as table;
+use crate::w3::{policies, turbo_store};
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+async fn set_policies(server: &TestServer, items: &serde_json::Value) {
+    let response = manage(
+        server,
+        Method::PUT,
+        "/policies",
+        Some(json!({ "items": items })),
+    )
+    .await;
+    assert_eq!(response.status(), 200, "policies are stored");
+}
+
+async fn exists(server: &TestServer, owner: &str, hash: &str) -> bool {
+    get(server, &token(owner, "ro"), hash).await.status() == 200
+}
+
+async fn json_of(response: reqwest::Response) -> serde_json::Value {
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+fn bytes(length: usize) -> Vec<u8> {
+    vec![7; length]
+}
+
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+#[tokio::test]
+async fn the_least_recently_used_artifacts_are_evicted_past_the_owner_cap() {
+    let server = server().await;
+    set_policies(
+        &server,
+        &json!([{ "ownerId": OWNER, "turboMaxBytes": 250 }]),
+    )
+    .await;
+    let rw = token(OWNER, "rw");
+    for hash in ["a1", "b2", "c3"] {
+        assert_eq!(put(&server, &rw, hash, bytes(100)).await.status(), 200);
+        pause().await;
+    }
+    assert!(!exists(&server, OWNER, "a1").await, "the oldest is evicted");
+    assert!(exists(&server, OWNER, "b2").await);
+    assert!(exists(&server, OWNER, "c3").await, "the new one stays");
+    let left = table::Entity::find().all(&server.db().pool).await.unwrap();
+    assert_eq!(left.len(), 2, "its row went with it");
+}
+
+#[tokio::test]
+async fn one_owners_cap_never_evicts_another_owners_artifacts() {
+    let server = server().await;
+    set_policies(
+        &server,
+        &json!([{ "ownerId": OWNER, "turboMaxBytes": 150 }]),
+    )
+    .await;
+    let other = token(OTHER_OWNER, "rw");
+    assert_eq!(put(&server, &other, "o1", bytes(100)).await.status(), 200);
+    pause().await;
+    let rw = token(OWNER, "rw");
+    for hash in ["a1", "b2"] {
+        assert_eq!(put(&server, &rw, hash, bytes(100)).await.status(), 200);
+        pause().await;
+    }
+    assert!(!exists(&server, OWNER, "a1").await, "over its own cap");
+    assert!(exists(&server, OTHER_OWNER, "o1").await, "untouched");
+}
+
+#[tokio::test]
+async fn the_global_budget_evicts_across_owners_oldest_first() {
+    let server = start(
+        &[("TURBO_MAX_BYTES", "250")],
+        &json!([
+            { "id": OWNER, "turbo": true },
+            { "id": OTHER_OWNER, "turbo": true },
+        ]),
+    )
+    .await;
+    assert_eq!(
+        put(&server, &token(OWNER, "rw"), "a1", bytes(100))
+            .await
+            .status(),
+        200
+    );
+    pause().await;
+    assert_eq!(
+        put(&server, &token(OTHER_OWNER, "rw"), "o1", bytes(100))
+            .await
+            .status(),
+        200
+    );
+    pause().await;
+    assert_eq!(
+        put(&server, &token(OTHER_OWNER, "rw"), "o2", bytes(100))
+            .await
+            .status(),
+        200
+    );
+    assert!(!exists(&server, OWNER, "a1").await, "the oldest of all");
+    assert!(exists(&server, OTHER_OWNER, "o1").await);
+    assert!(exists(&server, OTHER_OWNER, "o2").await);
+    let total = turbo_store::stored_bytes(server.db(), None).await.unwrap();
+    assert_eq!(total, 200);
+}
+
+#[tokio::test]
+async fn an_artifact_that_cannot_fit_is_403_over_limit_and_not_stored() {
+    let server = server().await;
+    set_policies(&server, &json!([{ "ownerId": OWNER, "turboMaxBytes": 50 }])).await;
+    let rw = token(OWNER, "rw");
+    // Announced by Content-Length.
+    let response = put(&server, &rw, "big1", bytes(100)).await;
+    assert_eq!(response.status(), 403);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "remote_caching_over_limit");
+    // Streamed without a length.
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![Ok(bytes(40)), Ok(bytes(40))];
+    let streamed = reqwest::Client::new()
+        .put(url(&server, "/artifacts/big2"))
+        .bearer_auth(&rw)
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks,
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), 403, "also without a length");
+    assert!(!exists(&server, OWNER, "big1").await);
+    assert!(!exists(&server, OWNER, "big2").await);
+    // Reading still works for an owner over its limit.
+    assert_eq!(put(&server, &rw, "small", bytes(30)).await.status(), 200);
+    assert!(exists(&server, OWNER, "small").await);
+}
+
+#[tokio::test]
+async fn unread_artifacts_expire_sooner_when_untrusted() {
+    let server = server().await;
+    let trusted = token(OWNER, "rw");
+    let untrusted = jwt_untrusted(OWNER);
+    assert_eq!(put(&server, &trusted, "t1", bytes(10)).await.status(), 200);
+    assert_eq!(
+        put(&server, &untrusted, "u1", bytes(10)).await.status(),
+        200
+    );
+    let rows = table::Entity::find().all(&server.db().pool).await.unwrap();
+    for row in &rows {
+        assert_eq!(row.trusted, row.hash == "t1", "the trust bit is recorded");
+    }
+    let age = |hash: &'static str, days: i64| {
+        let pool = &server.db().pool;
+        async move {
+            table::Entity::update_many()
+                .col_expr(
+                    table::Column::LastAccessedAt,
+                    (crate::db::now_ms() - days * DAY_MS).into(),
+                )
+                .filter(table::Column::Hash.eq(hash))
+                .exec(pool)
+                .await
+                .unwrap();
+        }
+    };
+    // Four days unread: past the untrusted lifetime of 3, within the trusted one of 14.
+    age("t1", 4).await;
+    age("u1", 4).await;
+    let rules = policies::load(server.db()).await.unwrap();
+    let removed = turbo_store::sweep(server.storage(), &rules, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(removed.artifacts, 1);
+    assert!(exists(&server, OWNER, "t1").await);
+    assert!(!exists(&server, OWNER, "u1").await, "untrusted expired");
+    // Fifteen days unread: past the default lifetime.
+    age("t1", 15).await;
+    let second = turbo_store::sweep(server.storage(), &rules, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(second.artifacts, 1);
+    assert!(!exists(&server, OWNER, "t1").await, "idle for too long");
+
+    // The policy changes the lifetime.
+    set_policies(
+        &server,
+        &json!([{ "ownerId": OWNER, "turboIdleTtlDays": 30 }]),
+    )
+    .await;
+    assert_eq!(put(&server, &trusted, "t2", bytes(10)).await.status(), 200);
+    age("t2", 20).await;
+    let longer = policies::load(server.db()).await.unwrap();
+    turbo_store::sweep(server.storage(), &longer, u64::MAX)
+        .await
+        .unwrap();
+    assert!(exists(&server, OWNER, "t2").await, "kept for 30 days");
+}
+
+fn jwt_untrusted(owner: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    jsonwebtoken::encode(
+        &Header::default(),
+        &json!({
+            "iss": "zr-dashboard", "aud": "zr-turbo", "own": owner, "mode": "rw",
+            "ep": 0, "exp": now.saturating_add(3600), "trusted": false,
+        }),
+        &EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn requests_are_logged_as_events_and_counted() {
+    let server = server().await;
+    let rw = token(OWNER, "rw");
+    assert_eq!(get(&server, &rw, "e1").await.status(), 404);
+    assert_eq!(put(&server, &rw, "e1", bytes(10)).await.status(), 200);
+    assert_eq!(get(&server, &rw, "e1").await.status(), 200);
+    assert_eq!(
+        put(&server, &token(OWNER, "ro"), "e2", bytes(10))
+            .await
+            .status(),
+        403
+    );
+    // The batch query counts a hit and a miss.
+    let batch = reqwest::Client::new()
+        .post(url(&server, "/artifacts"))
+        .bearer_auth(&rw)
+        .json(&json!({ "hashes": ["e1", "nope"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), 200);
+    let bad = reqwest::Client::new()
+        .get(url(&server, "/artifacts/e1"))
+        .bearer_auth("garbage")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+
+    let kind = |kind: &'static str| {
+        let server = &server;
+        async move {
+            let page =
+                json_of(manage(server, Method::GET, &format!("/events?kind={kind}"), None).await)
+                    .await;
+            page["items"].as_array().unwrap().clone()
+        }
+    };
+    let hits = kind("turbo_hit").await;
+    assert_eq!(hits.len(), 2, "GET and batch");
+    assert!(
+        hits.iter()
+            .all(|event| event["key"] == "e1" && event["bytes"] == 10)
+    );
+    assert_eq!(hits[0]["ownerId"], OWNER);
+    assert_eq!(hits[0]["repoId"], "42", "from the token");
+    assert_eq!(kind("turbo_miss").await.len(), 2, "GET and batch");
+    let puts = kind("turbo_put").await;
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0]["durationMs"], 1234, "x-artifact-duration");
+    let rejected = kind("turbo_rejected").await;
+    let reasons: Vec<&str> = rejected
+        .iter()
+        .map(|event| event["scope"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"read_only"), "{reasons:?}");
+    assert!(reasons.contains(&"bad_token"), "{reasons:?}");
+    assert!(
+        rejected
+            .iter()
+            .all(|event| !event.to_string().contains("garbage")),
+        "no token text in the log"
+    );
+
+    let metrics = reqwest::get(format!("{}/metrics", server.url))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for series in [
+        "turbo_requests_total{result=\"hit\"} 2",
+        "turbo_requests_total{result=\"miss\"} 2",
+        "turbo_requests_total{result=\"put\"} 1",
+        "turbo_requests_total{result=\"rejected\"} 2",
+        "turbo_put_bytes_total 10",
+        "turbo_auth_failures_total 1",
+        "turbo_stored_bytes 10",
+    ] {
+        assert!(metrics.contains(series), "{series} in\n{metrics}");
+    }
+}
+
+#[tokio::test]
+async fn usage_lists_owners_with_caps_and_the_last_day() {
+    let server = server().await;
+    set_policies(
+        &server,
+        &json!([{ "ownerId": OWNER, "turboMaxBytes": 1000 }]),
+    )
+    .await;
+    let rw = token(OWNER, "rw");
+    assert_eq!(put(&server, &rw, "u1", bytes(30)).await.status(), 200);
+    assert_eq!(
+        put(&server, &jwt_untrusted(OWNER), "u2", bytes(20))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(get(&server, &rw, "u1").await.status(), 200);
+    assert_eq!(get(&server, &rw, "zz").await.status(), 404);
+    assert_eq!(
+        put(&server, &token(OTHER_OWNER, "rw"), "o1", bytes(5))
+            .await
+            .status(),
+        200
+    );
+
+    let usage = json_of(manage(&server, Method::GET, "/turbo/usage?top=1", None).await).await;
+    let items = usage["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(usage["totalBytes"], 55);
+    assert_eq!(usage["budgetBytes"], 40_u64 * 1024 * 1024 * 1024);
+    let first = &items[0];
+    assert_eq!(first["ownerId"], OWNER, "largest first");
+    assert_eq!(first["artifacts"], 2);
+    assert_eq!(first["bytes"], 50);
+    assert_eq!(first["untrustedArtifacts"], 1);
+    assert_eq!(first["untrustedBytes"], 20);
+    assert_eq!(first["maxBytes"], 1000);
+    assert_eq!(first["last24h"]["puts"], 2);
+    assert_eq!(first["last24h"]["hits"], 1);
+    assert_eq!(first["last24h"]["misses"], 1);
+    assert_eq!(first["top"][0]["hash"], "u1", "the largest artifact");
+
+    let one = json_of(
+        manage(
+            &server,
+            Method::GET,
+            &format!("/turbo/usage?ownerId={OTHER_OWNER}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(one["items"].as_array().unwrap().len(), 1, "one owner only");
+    assert_eq!(one["items"][0]["bytes"], 5);
+    assert_eq!(one["items"][0]["maxBytes"], 30_u64 * 1024 * 1024 * 1024);
+    let bad = manage(&server, Method::GET, "/turbo/usage?ownerId=abc", None).await;
+    assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn purge_counts_first_deletes_one_owner_and_is_audited() {
+    let server = server().await;
+    let rw = token(OWNER, "rw");
+    assert_eq!(put(&server, &rw, "p1", bytes(30)).await.status(), 200);
+    assert_eq!(put(&server, &rw, "p2", bytes(20)).await.status(), 200);
+    assert_eq!(
+        put(&server, &token(OTHER_OWNER, "rw"), "o1", bytes(5))
+            .await
+            .status(),
+        200
+    );
+    table::Entity::update_many()
+        .col_expr(
+            table::Column::LastAccessedAt,
+            (crate::db::now_ms() - 10 * DAY_MS).into(),
+        )
+        .filter(table::Column::Hash.eq("p1"))
+        .exec(&server.db().pool)
+        .await
+        .unwrap();
+
+    let path = |query: &str| format!("/turbo/artifacts?ownerId={OWNER}&{query}");
+    let refused = manage(&server, Method::DELETE, &path(""), None).await;
+    assert_eq!(refused.status(), 400, "no filter and no all");
+    let dry = json_of(manage(&server, Method::DELETE, &path("olderThanDays=5"), None).await).await;
+    assert_eq!(dry["dryRun"], true, "dry run unless told otherwise");
+    assert_eq!(
+        (dry["artifacts"].as_u64(), dry["bytes"].as_u64()),
+        (Some(1), Some(30))
+    );
+    assert_eq!(
+        table::Entity::find()
+            .all(&server.db().pool)
+            .await
+            .unwrap()
+            .len(),
+        3,
+        "a dry run deletes nothing"
+    );
+
+    let done = json_of(
+        manage(
+            &server,
+            Method::DELETE,
+            &path("olderThanDays=5&dryRun=false"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(done["dryRun"], false);
+    assert_eq!(done["artifacts"], 1);
+    assert!(!exists(&server, OWNER, "p1").await);
+    assert!(exists(&server, OWNER, "p2").await, "newer is kept");
+
+    let all = json_of(
+        manage(
+            &server,
+            Method::DELETE,
+            &path("all=true&dryRun=false"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(all["artifacts"], 1);
+    assert!(!exists(&server, OWNER, "p2").await);
+    assert!(
+        exists(&server, OTHER_OWNER, "o1").await,
+        "another owner is never touched"
+    );
+
+    let audit = json_of(manage(&server, Method::GET, "/audit", None).await).await;
+    let purges: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["action"] == "purge_turbo_artifacts")
+        .collect();
+    assert_eq!(purges.len(), 2, "only real purges");
+    assert_eq!(purges[0]["deletedEntries"], 1);
+}
+
+#[tokio::test]
+async fn turbo_policy_limits_are_validated_and_listed() {
+    let server = server().await;
+    let bad = manage(
+        &server,
+        Method::PUT,
+        "/policies",
+        Some(json!({ "items": [{ "ownerId": OWNER, "turboMaxBytes": 0 }] })),
+    )
+    .await;
+    assert_eq!(bad.status(), 400);
+    set_policies(
+        &server,
+        &json!([{ "ownerId": OWNER, "turboMaxBytes": 5, "turboIdleTtlDays": 9, "turboUntrustedTtlDays": 2 }]),
+    )
+    .await;
+    let listed = json_of(manage(&server, Method::GET, "/policies", None).await).await;
+    let item = &listed["items"][0];
+    assert_eq!(item["turboMaxBytes"], 5);
+    assert_eq!(item["turboIdleTtlDays"], 9);
+    assert_eq!(item["turboUntrustedTtlDays"], 2);
+}

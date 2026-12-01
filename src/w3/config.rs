@@ -7,6 +7,8 @@ use crate::config::ConfigError;
 
 /// Largest single turbo artifact accepted unless `TURBO_MAX_ARTIFACT_BYTES` says otherwise.
 const DEFAULT_TURBO_MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Bytes all turbo artifacts may occupy unless `TURBO_MAX_BYTES` says otherwise.
+const DEFAULT_TURBO_MAX_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 /// Shortest `TURBO_TOKEN_SECRET`; HS256 keys shorter than the hash are guessable.
 const MIN_TURBO_SECRET_BYTES: usize = 32;
 
@@ -57,6 +59,8 @@ pub(crate) struct W3Config {
     pub(crate) turbo_token_secret_previous: Option<Secret>,
     /// Largest turbo artifact; a larger one is refused with 413.
     pub(crate) turbo_max_artifact_bytes: u64,
+    /// Bytes all turbo artifacts may occupy together; least recently read ones are evicted past it.
+    pub(crate) turbo_max_bytes: u64,
 }
 
 impl Default for W3Config {
@@ -71,6 +75,7 @@ impl Default for W3Config {
             turbo_token_secret: None,
             turbo_token_secret_previous: None,
             turbo_max_artifact_bytes: DEFAULT_TURBO_MAX_ARTIFACT_BYTES,
+            turbo_max_bytes: DEFAULT_TURBO_MAX_BYTES,
         }
     }
 }
@@ -184,6 +189,7 @@ impl W3Config {
                 "TURBO_MAX_ARTIFACT_BYTES",
                 DEFAULT_TURBO_MAX_ARTIFACT_BYTES,
             )?,
+            turbo_max_bytes: number(vars, "TURBO_MAX_BYTES", DEFAULT_TURBO_MAX_BYTES)?,
         })
     }
 }

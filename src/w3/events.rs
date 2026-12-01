@@ -49,10 +49,18 @@ pub(crate) enum EventKind {
     ArtifactUpload,
     /// A download URL for an artifact was issued to a job.
     ArtifactDownload,
+    /// A turbo artifact was served (`key` is its hash).
+    TurboHit,
+    TurboMiss,
+    /// A turbo artifact was stored.
+    TurboPut,
+    /// A turbo request was refused; `scope` holds the reason: `bad_token`, `flag_off`, `epoch`,
+    /// `read_only`, `over_limit` or `too_large`.
+    TurboRejected,
 }
 
 impl EventKind {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::RestoreHit,
         Self::RestorePartial,
         Self::RestoreMiss,
@@ -62,6 +70,10 @@ impl EventKind {
         Self::AuthRejected,
         Self::ArtifactUpload,
         Self::ArtifactDownload,
+        Self::TurboHit,
+        Self::TurboMiss,
+        Self::TurboPut,
+        Self::TurboRejected,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -75,6 +87,10 @@ impl EventKind {
             Self::AuthRejected => "auth_rejected",
             Self::ArtifactUpload => "artifact_upload",
             Self::ArtifactDownload => "artifact_download",
+            Self::TurboHit => "turbo_hit",
+            Self::TurboMiss => "turbo_miss",
+            Self::TurboPut => "turbo_put",
+            Self::TurboRejected => "turbo_rejected",
         }
     }
 

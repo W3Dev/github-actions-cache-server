@@ -56,6 +56,7 @@ struct RawClaims {
     repo: Option<Scalar>,
     lease: Option<Scalar>,
     run: Option<Scalar>,
+    trusted: Option<bool>,
 }
 
 /// Who a verified token speaks for.
@@ -67,6 +68,8 @@ pub(crate) struct TurboToken {
     pub(crate) repo_id: Option<String>,
     pub(crate) lease: Option<String>,
     pub(crate) run_id: Option<String>,
+    /// Whether what the token writes is trusted: `false` entries expire sooner. Defaults to true.
+    pub(crate) trusted: bool,
 }
 
 /// Why a token was refused. None of these carries the token.
@@ -162,6 +165,7 @@ impl TurboVerifier {
             repo_id: optional(raw.repo),
             lease: optional(raw.lease),
             run_id: optional(raw.run),
+            trusted: raw.trusted.unwrap_or(true),
         })
     }
 }

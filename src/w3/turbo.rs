@@ -24,7 +24,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::config::W3Config;
 use super::entities::turbo_artifacts as table;
+use super::events::{EventKind, NewEvent};
 use super::turbo_auth::{Mode, TokenError, TurboToken, TurboVerifier, bearer};
+use super::turbo_store::{self, Limits};
 use crate::db::now_ms;
 use crate::routes::AppState;
 use crate::storage::{ReadError, UploadKind};
@@ -46,6 +48,10 @@ pub(crate) struct Turbo {
     pub(crate) enabled: bool,
     pub(crate) verifier: TurboVerifier,
     pub(crate) max_artifact_bytes: u64,
+    /// Bytes all artifacts may occupy together.
+    pub(crate) max_bytes: u64,
+    /// One eviction pass at a time, so that concurrent uploads do not evict the same rows twice.
+    evicting: tokio::sync::Mutex<()>,
 }
 
 impl Turbo {
@@ -57,6 +63,8 @@ impl Turbo {
                 config.turbo_token_secret_previous.as_ref(),
             ),
             max_artifact_bytes: config.turbo_max_artifact_bytes,
+            max_bytes: config.turbo_max_bytes,
+            evicting: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -112,11 +120,67 @@ fn read_only() -> Response {
     error(StatusCode::FORBIDDEN, "forbidden", "read only")
 }
 
+/// Why a request was refused, as the event log and the metrics name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    BadToken,
+    FlagOff,
+    Epoch,
+    ReadOnly,
+    OverLimit,
+    TooLarge,
+}
+
+impl Refusal {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadToken => "bad_token",
+            Self::FlagOff => "flag_off",
+            Self::Epoch => "epoch",
+            Self::ReadOnly => "read_only",
+            Self::OverLimit => "over_limit",
+            Self::TooLarge => "too_large",
+        }
+    }
+
+    /// Whether the refusal is the token's or the owner's, not a limit of a verified writer.
+    const fn is_auth(self) -> bool {
+        matches!(self, Self::BadToken | Self::FlagOff | Self::Epoch)
+    }
+}
+
+fn event(kind: EventKind, token: Option<&TurboToken>, hash: Option<&str>) -> NewEvent {
+    let mut event = NewEvent::new(kind);
+    event.key = hash.map(str::to_owned);
+    if let Some(token) = token {
+        event.owner_id = Some(token.owner_id.clone());
+        event.repo_id.clone_from(&token.repo_id);
+        event.run_id.clone_from(&token.run_id);
+        event.job_id.clone_from(&token.lease);
+    }
+    event
+}
+
+/// Logs and counts a refusal. Refusals of tokens and owners are throttled per job and minute;
+/// they are the ones an unauthenticated caller can repeat without limit.
+fn refuse(state: &AppState, why: Refusal, token: Option<&TurboToken>, hash: Option<&str>) {
+    state.metrics.record_turbo("rejected");
+    let mut rejected = event(EventKind::TurboRejected, token, hash);
+    rejected.scope = Some(why.as_str().to_owned());
+    if why.is_auth() {
+        state.metrics.record_turbo_auth_failure();
+        state.w3.rejections.record(&state.w3.events, rejected);
+    } else {
+        state.w3.events.record(rejected);
+    }
+}
+
 /// A valid token of an owner that has turbo on, at an epoch not revoked.
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<TurboToken, Box<Response>> {
     let token = bearer(headers)
         .and_then(|token| state.w3.turbo.verifier.verify(token))
         .map_err(|reason: TokenError| {
+            refuse(state, Refusal::BadToken, None, None);
             Box::new(error(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -125,7 +189,14 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<TurboToken, Box<Re
         })?;
     match state.w3.owners.turbo_epoch(&token.owner_id) {
         Some(epoch) if token.epoch >= epoch => Ok(token),
-        _ => Err(Box::new(disabled())),
+        Some(_) => {
+            refuse(state, Refusal::Epoch, Some(&token), None);
+            Err(Box::new(disabled()))
+        }
+        None => {
+            refuse(state, Refusal::FlagOff, Some(&token), None);
+            Err(Box::new(disabled()))
+        }
     }
 }
 
@@ -155,6 +226,22 @@ fn artifact_headers(response: &mut Response, row: &table::Model) {
     }
 }
 
+fn hit(state: &AppState, token: &TurboToken, hash: &str, row: &table::Model) {
+    state.metrics.record_turbo("hit");
+    let mut served = event(EventKind::TurboHit, Some(token), Some(hash));
+    served.bytes = Some(row.size_bytes);
+    served.duration_ms = Some(row.duration_ms);
+    state.w3.events.record(served);
+}
+
+fn miss(state: &AppState, token: &TurboToken, hash: &str) {
+    state.metrics.record_turbo("miss");
+    state
+        .w3
+        .events
+        .record(event(EventKind::TurboMiss, Some(token), Some(hash)));
+}
+
 async fn find(
     state: &AppState,
     owner_id: &str,
@@ -181,7 +268,10 @@ async fn get_artifact(
     }
     let row = match find(&state, &token.owner_id, &hash).await {
         Ok(Some(row)) => row,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found", "artifact not found"),
+        Ok(None) => {
+            miss(&state, &token, &hash);
+            return error(StatusCode::NOT_FOUND, "not_found", "artifact not found");
+        }
         Err(response) => return *response,
     };
     let download = match state
@@ -198,10 +288,12 @@ async fn get_artifact(
                     .exec(&state.storage.db.pool)
                     .await,
             );
+            miss(&state, &token, &hash);
             return error(StatusCode::NOT_FOUND, "not_found", "artifact not found");
         }
         Err(error) => return internal(error),
     };
+    hit(&state, &token, &hash, &row);
     touch(&state, &row).await;
     let mut response = Response::new(Body::from_stream(download.stream));
     artifact_headers(&mut response, &row);
@@ -249,16 +341,16 @@ async fn head_artifact(
     }
 }
 
-/// Streams a request body into storage, hashing it and refusing more than the limit; returns
-/// the digest state and the byte count.
+/// Streams a request body into storage, hashing it; returns the digest state and the byte count,
+/// or `None` when the body is longer than `max` (and nothing is stored).
 async fn receive(
     state: &AppState,
     token: &TurboToken,
     hash: &str,
     body: Body,
     announced: Option<u64>,
-) -> Result<(Sha256, u64), Box<Response>> {
-    let max = state.w3.turbo.max_artifact_bytes;
+    max: u64,
+) -> Result<Option<(Sha256, u64)>, Box<Response>> {
     let progress = Arc::new(Mutex::new((Sha256::new(), 0_u64)));
     let exceeded = Arc::new(AtomicBool::new(false));
     let stream = {
@@ -290,13 +382,50 @@ async fn receive(
         )
         .await;
     if exceeded.load(Ordering::Relaxed) {
-        return Err(Box::new(too_large()));
+        return Ok(None);
     }
     if let Err(failure) = uploaded {
         return Err(Box::new(internal(failure)));
     }
     let mut progress = progress.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok((std::mem::take(&mut progress.0), progress.1))
+    Ok(Some((std::mem::take(&mut progress.0), progress.1)))
+}
+
+/// The row of an artifact just stored, from the request's headers.
+fn new_row(
+    token: &TurboToken,
+    hash: &str,
+    headers: &HeaderMap,
+    size: u64,
+    hasher: Sha256,
+) -> table::Model {
+    let now = now_ms();
+    table::Model {
+        owner_id: token.owner_id.clone(),
+        hash: hash.to_owned(),
+        size_bytes: i64::try_from(size).unwrap_or(i64::MAX),
+        duration_ms: header_text(headers, "x-artifact-duration")
+            .and_then(|value| value.parse::<i64>().ok())
+            .map_or(0, |value| value.max(0)),
+        tag: header_text(headers, "x-artifact-tag"),
+        sha: header_text(headers, "x-artifact-sha"),
+        dirty_hash: header_text(headers, "x-artifact-dirty-hash"),
+        content_sha256: format!("{:x}", hasher.finalize()),
+        repo_id: token.repo_id.clone(),
+        // A read-only token never gets here; whether the writer is trusted is the token's claim.
+        trusted: token.trusted,
+        created_at: now,
+        last_accessed_at: now,
+    }
+}
+
+/// 403 that makes turbo stop uploading for the rest of its run.
+fn over_limit() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "remote_caching_over_limit",
+        "Remote caching is over its storage limit",
+    )
 }
 
 fn too_large() -> Response {
@@ -320,6 +449,7 @@ async fn put_artifact(
         Err(response) => return *response,
     };
     if token.mode == Mode::Ro {
+        refuse(&state, Refusal::ReadOnly, Some(&token), Some(&hash));
         return read_only();
     }
     if !valid_hash(&hash) {
@@ -329,37 +459,48 @@ async fn put_artifact(
             "invalid artifact hash",
         );
     }
-    let max = state.w3.turbo.max_artifact_bytes;
+    let limits = match state
+        .w3
+        .policies
+        .turbo_limits(&state.storage.db, &token.owner_id)
+        .await
+    {
+        Ok(limits) => limits,
+        Err(failure) => return internal(failure),
+    };
+    // What one artifact may be: the per-artifact ceiling answers 413, the owner's cap and the
+    // global budget answer 403 `remote_caching_over_limit`.
+    let ceiling = state.w3.turbo.max_artifact_bytes;
+    let room = limits.max_bytes.min(state.w3.turbo.max_bytes);
     let announced = headers
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    if announced.is_some_and(|length| length > max) {
+    if announced.is_some_and(|length| length > ceiling) {
+        refuse(&state, Refusal::TooLarge, Some(&token), Some(&hash));
         return too_large();
     }
+    if announced.is_some_and(|length| length > room) {
+        refuse(&state, Refusal::OverLimit, Some(&token), Some(&hash));
+        return over_limit();
+    }
 
-    let (hasher, size) = match receive(&state, &token, &hash, body, announced).await {
-        Ok(received) => received,
-        Err(response) => return *response,
+    let Some((hasher, size)) =
+        (match receive(&state, &token, &hash, body, announced, ceiling.min(room)).await {
+            Ok(received) => received,
+            Err(response) => return *response,
+        })
+    else {
+        return if room < ceiling {
+            refuse(&state, Refusal::OverLimit, Some(&token), Some(&hash));
+            over_limit()
+        } else {
+            refuse(&state, Refusal::TooLarge, Some(&token), Some(&hash));
+            too_large()
+        };
     };
-    let now = now_ms();
-    let row = table::Model {
-        owner_id: token.owner_id.clone(),
-        hash: hash.clone(),
-        size_bytes: i64::try_from(size).unwrap_or(i64::MAX),
-        duration_ms: header_text(&headers, "x-artifact-duration")
-            .and_then(|value| value.parse::<i64>().ok())
-            .map_or(0, |value| value.max(0)),
-        tag: header_text(&headers, "x-artifact-tag"),
-        sha: header_text(&headers, "x-artifact-sha"),
-        dirty_hash: header_text(&headers, "x-artifact-dirty-hash"),
-        content_sha256: format!("{:x}", hasher.finalize()),
-        repo_id: token.repo_id.clone(),
-        // A read-only token never gets here, so whoever writes is trusted to.
-        trusted: true,
-        created_at: now,
-        last_accessed_at: now,
-    };
+    let row = new_row(&token, &hash, &headers, size, hasher);
+    let duration_ms = row.duration_ms;
     let stored = table::Entity::insert(row.into_active_model())
         .on_conflict(
             OnConflict::columns([table::Column::OwnerId, table::Column::Hash])
@@ -378,9 +519,41 @@ async fn put_artifact(
         )
         .exec_without_returning(&state.storage.db.pool)
         .await;
-    match stored {
-        Ok(_) => Json(json!({ "urls": [format!("/v8/artifacts/{hash}")] })).into_response(),
-        Err(failure) => internal(failure),
+    if let Err(failure) = stored {
+        return internal(failure);
+    }
+    state.metrics.record_turbo("put");
+    state.metrics.record_turbo_put_bytes(size);
+    let mut put = event(EventKind::TurboPut, Some(&token), Some(&hash));
+    put.bytes = i64::try_from(size).ok();
+    put.duration_ms = Some(duration_ms);
+    state.w3.events.record(put);
+    make_room(&state, &token.owner_id, &hash, &limits).await;
+    Json(json!({ "urls": [format!("/v8/artifacts/{hash}")] })).into_response()
+}
+
+/// Evicts least recently read artifacts, never the one just stored, until the owner is within
+/// its cap and the store within the global budget. A failure is logged: the upload has
+/// succeeded, and the scheduled sweep tries again.
+async fn make_room(state: &AppState, owner: &str, hash: &str, limits: &Limits) {
+    let _guard = state.w3.turbo.evicting.lock().await;
+    let evicted = turbo_store::enforce(
+        &state.storage,
+        owner,
+        limits,
+        state.w3.turbo.max_bytes,
+        Some((owner, hash)),
+    )
+    .await;
+    match evicted {
+        Ok(removed) if removed.artifacts > 0 => tracing::info!(
+            owner,
+            artifacts = removed.artifacts,
+            bytes = removed.bytes,
+            "turbo eviction made room for an upload"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "turbo eviction failed"),
     }
 }
 
@@ -440,6 +613,7 @@ async fn query_artifacts(State(state): State<AppState>, request: Request) -> Res
     let mut answer: BTreeMap<String, Option<QueryHit>> =
         query.hashes.into_iter().map(|hash| (hash, None)).collect();
     for row in rows {
+        hit(&state, &token, &row.hash, &row);
         answer.insert(
             row.hash,
             Some(QueryHit {
@@ -448,6 +622,11 @@ async fn query_artifacts(State(state): State<AppState>, request: Request) -> Res
                 dirty_hash: row.dirty_hash,
             }),
         );
+    }
+    for (hash, found) in &answer {
+        if found.is_none() && valid_hash(hash) {
+            miss(&state, &token, hash);
+        }
     }
     Json(answer).into_response()
 }
@@ -458,8 +637,14 @@ async fn events(State(state): State<AppState>, request: Request) -> Response {
     if let Err(response) = authorize(&state, &parts.headers) {
         return *response;
     }
-    // Drain a bounded amount so the client sees its request taken.
-    drop(axum::body::to_bytes(body, JSON_BODY_LIMIT).await);
+    // Read a bounded amount, count the events and discard them.
+    if let Ok(bytes) = axum::body::to_bytes(body, JSON_BODY_LIMIT).await
+        && let Ok(serde_json::Value::Array(sent)) = serde_json::from_slice(&bytes)
+    {
+        state
+            .metrics
+            .record_turbo_analytics(u64::try_from(sent.len()).unwrap_or(u64::MAX));
+    }
     Json(json!({})).into_response()
 }
 

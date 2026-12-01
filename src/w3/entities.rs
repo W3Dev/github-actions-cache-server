@@ -81,6 +81,12 @@ pub(crate) mod policies {
         pub(crate) share_across_repos: Option<String>,
         /// Days a self-hosted artifact is kept at most.
         pub(crate) artifact_retention_days: Option<i64>,
+        /// Bytes of turbo artifacts the owner may keep.
+        pub(crate) turbo_max_bytes: Option<i64>,
+        /// Days a turbo artifact may go unread.
+        pub(crate) turbo_idle_ttl_days: Option<i64>,
+        /// Days an artifact written by an untrusted token may go unread.
+        pub(crate) turbo_untrusted_ttl_days: Option<i64>,
         pub(crate) updated_at: i64,
     }
 

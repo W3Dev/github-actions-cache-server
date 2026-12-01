@@ -415,6 +415,10 @@ pub(crate) struct PolicyInput {
     share_across_repos: Option<ShareMode>,
     /// Days a self-hosted artifact is kept at most, see `PolicyView`
     artifact_retention_days: Option<i64>,
+    /// Turbo cap in bytes, see `PolicyView`
+    turbo_max_bytes: Option<i64>,
+    turbo_idle_ttl_days: Option<i64>,
+    turbo_untrusted_ttl_days: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -447,6 +451,14 @@ pub(crate) struct PolicyView {
     /// defers to a less specific policy; without any, 30. Applies to artifacts uploaded after
     /// the change; the cache's other limits never touch artifacts.
     artifact_retention_days: Option<i64>,
+    /// Bytes of turbo artifacts an organization may keep (policies with a repository are
+    /// ignored for turbo); least recently used artifacts are evicted past it. `null` defers to
+    /// the global policy, then 30 GiB
+    turbo_max_bytes: Option<i64>,
+    /// Days a turbo artifact may go unread; `null` defers, then 14
+    turbo_idle_ttl_days: Option<i64>,
+    /// Days an artifact written by an untrusted token may go unread; `null` defers, then 3
+    turbo_untrusted_ttl_days: Option<i64>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -467,6 +479,9 @@ fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
                 idle_ttl_days: policy.idle_ttl_days,
                 share_across_repos: policy.share_across_repos,
                 artifact_retention_days: policy.artifact_retention_days,
+                turbo_max_bytes: policy.turbo_max_bytes,
+                turbo_idle_ttl_days: policy.turbo_idle_ttl_days,
+                turbo_untrusted_ttl_days: policy.turbo_untrusted_ttl_days,
             })
             .collect(),
     })
@@ -519,6 +534,9 @@ pub(crate) async fn put_policies(
             idle_ttl_days: item.idle_ttl_days,
             share_across_repos: item.share_across_repos,
             artifact_retention_days: item.artifact_retention_days,
+            turbo_max_bytes: item.turbo_max_bytes,
+            turbo_idle_ttl_days: item.turbo_idle_ttl_days,
+            turbo_untrusted_ttl_days: item.turbo_untrusted_ttl_days,
         })
         .collect();
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
@@ -700,7 +718,7 @@ pub(crate) struct AuditItem {
     /// The `x-actor` header, default `api`
     actor: String,
     /// `delete_cache_entries`, `delete_cache_entry`, `delete_storage_location`, `delete_artifact`,
-    /// `put_policies`, `put_allowed_owners`, `revoke_turbo_tokens`, or `policy_eviction` (one row per cleanup run that
+    /// `put_policies`, `put_allowed_owners`, `revoke_turbo_tokens`, `purge_turbo_artifacts`, or `policy_eviction` (one row per cleanup run that
     /// evicted entries by policy, actor `cleanup`)
     action: String,
     /// The filters given, as an object (`{"id": ...}` for a single entry); the new list for
