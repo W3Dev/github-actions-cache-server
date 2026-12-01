@@ -14,6 +14,8 @@ pub(crate) mod health;
 mod owners;
 pub(crate) mod policies;
 pub(crate) mod routes;
+pub(crate) mod turbo;
+pub(crate) mod turbo_auth;
 pub(crate) mod usage;
 
 use std::sync::Arc;
@@ -39,6 +41,8 @@ pub(crate) struct W3 {
     pub(crate) policies: PolicyCache,
     /// See `LOOKUP_DEADLINE_MS`.
     pub(crate) lookup_deadline: Option<std::time::Duration>,
+    /// The Turborepo remote cache.
+    pub(crate) turbo: turbo::Turbo,
 }
 
 impl W3 {
@@ -50,6 +54,7 @@ impl W3 {
             readiness: health::Readiness::default(),
             policies: PolicyCache::default(),
             lookup_deadline: config.lookup_deadline,
+            turbo: turbo::Turbo::new(config),
         }))
     }
 }

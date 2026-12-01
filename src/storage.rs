@@ -31,11 +31,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use utoipa::ToSchema;
 
+use self::adapter::clamp_range;
 pub(crate) use self::adapter::{
-    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, StartPosition,
-    UploadKind,
+    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, ReadError,
+    StartPosition, UploadKind,
 };
-use self::adapter::{ReadError, clamp_range};
 pub(crate) use self::artifacts::{
     FinishedUpload, artifact_stream, delete_artifact_folder, discard_upload, finish_upload,
 };

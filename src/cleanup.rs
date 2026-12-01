@@ -625,6 +625,8 @@ pub(crate) async fn reconcile_orphaned_storage(
         .into_iter()
         .chain(uploads)
         .chain(artifacts)
+        // Turbo artifacts live below one top-level folder, tracked by `w3_turbo_artifacts`.
+        .chain([crate::w3::turbo::STORAGE_ROOT.to_owned()])
         .collect();
     let cutoff = now.saturating_sub(i64::try_from(grace_period.as_millis()).unwrap_or(i64::MAX));
 

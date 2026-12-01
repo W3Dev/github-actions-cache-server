@@ -54,6 +54,7 @@ pub(crate) fn router(state: AppState) -> Router {
             post(artifacts::twirp),
         )
         .nest("/management-api", management::router(&state.config))
+        .nest("/v8", crate::w3::turbo::router(&state.w3.turbo))
         .fallback(passthrough::forward)
         .with_state(state.clone())
         // twirp-rs buffers the whole body before a handler checks the token.
