@@ -37,7 +37,7 @@ use crate::config::Config;
 use crate::db::{CacheEntry, StorageLocation, cache_entries, storage_locations};
 use crate::error::Failure;
 use crate::storage::{CacheEntryMatch, CacheQuery, LocationDeletion};
-use crate::w3::{artifact_routes as artifacts, audit, routes as w3, usage};
+use crate::w3::{artifact_routes as artifacts, audit, routes as w3, turbo_routes, usage};
 
 /// GitHub limits cache keys to 512 characters.
 const MAX_FILTER_VALUE_CHARS: usize = 512;
@@ -743,6 +743,9 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(get_storage_location, delete_storage_location))
         .routes(routes!(w3::get_allowed_owners, w3::put_allowed_owners))
         .routes(routes!(w3::list_events))
+        .routes(routes!(w3::revoke_turbo_tokens))
+        .routes(routes!(turbo_routes::get_turbo_usage))
+        .routes(routes!(turbo_routes::purge_turbo_artifacts))
         .routes(routes!(w3::get_policies, w3::put_policies))
         .routes(routes!(w3::get_usage))
         .routes(routes!(w3::list_audit))

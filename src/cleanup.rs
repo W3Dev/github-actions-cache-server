@@ -101,6 +101,8 @@ pub(crate) struct CleanupSummary {
     pub(crate) policy_deleted_entries: u64,
     /// Self-hosted artifacts deleted for having expired.
     pub(crate) deleted_artifacts: u64,
+    /// Turbo artifacts deleted for having expired or exceeded a cap.
+    pub(crate) deleted_turbo_artifacts: u64,
     pub(crate) inspected_folders: u64,
     pub(crate) authorized_folders: u64,
     pub(crate) grace_period_folders: u64,
@@ -143,6 +145,7 @@ pub(crate) struct Cleanup {
     disabled: bool,
     retention: Option<Duration>,
     orphan_grace_period: Duration,
+    turbo_max_bytes: u64,
     /// `None` keeps events forever.
     events_retention: Option<Duration>,
     running: Mutex<HashSet<Task>>,
@@ -155,6 +158,7 @@ impl Cleanup {
             disabled: config.disable_cleanup_jobs,
             retention: config.cache_retention,
             orphan_grace_period: config.orphaned_storage_grace_period,
+            turbo_max_bytes: config.w3.turbo_max_bytes,
             events_retention: Some(config.w3.events_retention_days)
                 .filter(|days| *days != 0)
                 .map(|days| Duration::from_hours(u64::from(days).saturating_mul(24))),
@@ -452,6 +456,22 @@ impl Cleanup {
                 tracing::warn!(%error, "could not audit the policy evictions");
             }
         }
+        // Turbo artifacts: idle lifetimes and byte caps.
+        match crate::w3::turbo_store::sweep(
+            &self.storage,
+            &policies::load(db).await?,
+            self.turbo_max_bytes,
+        )
+        .await
+        {
+            Ok(removed) => {
+                summary.deleted_turbo_artifacts = summary
+                    .deleted_turbo_artifacts
+                    .saturating_add(removed.artifacts);
+                summary.reclaimed(0, removed.bytes);
+            }
+            Err(error) => summary.failed(failures, error),
+        }
         // Policies shrink the cache first, so the global budget evicts only what is left over.
         if let Err(error) = self.storage.enforce_storage_budget().await {
             summary.failed(failures, error);
@@ -625,6 +645,8 @@ pub(crate) async fn reconcile_orphaned_storage(
         .into_iter()
         .chain(uploads)
         .chain(artifacts)
+        // Turbo artifacts live below one top-level folder, tracked by `w3_turbo_artifacts`.
+        .chain([crate::w3::turbo::STORAGE_ROOT.to_owned()])
         .collect();
     let cutoff = now.saturating_sub(i64::try_from(grace_period.as_millis()).unwrap_or(i64::MAX));
 

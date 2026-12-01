@@ -20,6 +20,27 @@ pub(crate) mod allowed_owners {
         pub(crate) cache: bool,
         /// Whether the owner's artifact requests are served here instead of by GitHub.
         pub(crate) artifacts: bool,
+        /// Whether the owner's Turborepo remote cache requests are served.
+        pub(crate) turbo: bool,
+        /// Turbo tokens minted for an older epoch are refused; bumping it revokes them all.
+        pub(crate) turbo_epoch: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod turbo_epochs {
+    use sea_orm::entity::prelude::*;
+
+    /// The epoch an owner had when it was removed from the stored list; listing it again starts
+    /// from here, so that tokens revoked earlier stay revoked.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_turbo_epochs", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) owner_id: String,
+        pub(crate) turbo_epoch: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -77,6 +98,12 @@ pub(crate) mod policies {
         pub(crate) share_across_repos: Option<String>,
         /// Days a self-hosted artifact is kept at most.
         pub(crate) artifact_retention_days: Option<i64>,
+        /// Bytes of turbo artifacts the owner may keep.
+        pub(crate) turbo_max_bytes: Option<i64>,
+        /// Days a turbo artifact may go unread.
+        pub(crate) turbo_idle_ttl_days: Option<i64>,
+        /// Days an artifact written by an untrusted token may go unread.
+        pub(crate) turbo_untrusted_ttl_days: Option<i64>,
         pub(crate) updated_at: i64,
     }
 
@@ -139,6 +166,39 @@ pub(crate) mod artifacts {
         /// Milliseconds since the Unix epoch.
         pub(crate) created_at: i64,
         pub(crate) expires_at: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod turbo_artifacts {
+    use sea_orm::entity::prelude::*;
+
+    /// A Turborepo remote cache artifact. Its bytes are at `turbo/<ownerId>/<hash>/blob`.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_turbo_artifacts", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) owner_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) hash: String,
+        pub(crate) size_bytes: i64,
+        /// `x-artifact-duration`: how long the task took, in milliseconds.
+        pub(crate) duration_ms: i64,
+        /// `x-artifact-tag`, echoed as the client sent it.
+        pub(crate) tag: Option<String>,
+        /// `x-artifact-sha`, as the client sent it.
+        pub(crate) sha: Option<String>,
+        pub(crate) dirty_hash: Option<String>,
+        /// SHA-256 of the stored bytes, computed while streaming the upload.
+        pub(crate) content_sha256: String,
+        /// The repository of the writing token, when it had one; for usage only.
+        pub(crate) repo_id: Option<String>,
+        /// Whether a token trusted to write (not a read-only one) stored it.
+        pub(crate) trusted: bool,
+        pub(crate) created_at: i64,
+        pub(crate) last_accessed_at: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

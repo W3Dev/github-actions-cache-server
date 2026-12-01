@@ -31,11 +31,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use utoipa::ToSchema;
 
+use self::adapter::clamp_range;
 pub(crate) use self::adapter::{
-    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, StartPosition,
-    UploadKind,
+    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, ReadError,
+    StartPosition, UploadKind,
 };
-use self::adapter::{ReadError, clamp_range};
 pub(crate) use self::artifacts::{
     FinishedUpload, artifact_stream, delete_artifact_folder, discard_upload, finish_upload,
 };
@@ -917,7 +917,10 @@ impl Storage {
         let mut usage = if let Some(usage) = filesystem_usage {
             usage.used_bytes
         } else {
-            u64::try_from(self.db.stored_bytes().await?).unwrap_or(0)
+            // Turbo artifacts share the volume but are not storage locations.
+            u64::try_from(self.db.stored_bytes().await?)
+                .unwrap_or(0)
+                .saturating_add(crate::w3::turbo_store::stored_bytes(&self.db, None).await?)
         };
         if budget == 0 || usage <= budget {
             return Ok(());

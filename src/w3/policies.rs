@@ -68,6 +68,12 @@ pub(crate) struct Policy {
     pub(crate) share_across_repos: Option<ShareMode>,
     /// The longest a self-hosted artifact is kept, in days.
     pub(crate) artifact_retention_days: Option<i64>,
+    /// Bytes of turbo artifacts an owner may keep.
+    pub(crate) turbo_max_bytes: Option<i64>,
+    /// Days a turbo artifact may go unread.
+    pub(crate) turbo_idle_ttl_days: Option<i64>,
+    /// Days an artifact written by an untrusted token may go unread.
+    pub(crate) turbo_untrusted_ttl_days: Option<i64>,
 }
 
 /// Days an artifact is kept when no policy says otherwise, like GitHub's default.
@@ -94,6 +100,9 @@ impl From<policies::Model> for Policy {
             idle_ttl_days: row.idle_ttl_days,
             share_across_repos: row.share_across_repos.as_deref().map(ShareMode::parse),
             artifact_retention_days: row.artifact_retention_days,
+            turbo_max_bytes: row.turbo_max_bytes,
+            turbo_idle_ttl_days: row.turbo_idle_ttl_days,
+            turbo_untrusted_ttl_days: row.turbo_untrusted_ttl_days,
         }
     }
 }
@@ -119,6 +128,9 @@ pub(crate) fn validate(items: &[Policy]) -> Result<(), Invalid> {
             ("prScopeTtlHours", item.pr_scope_ttl_hours),
             ("idleTtlDays", item.idle_ttl_days),
             ("artifactRetentionDays", item.artifact_retention_days),
+            ("turboMaxBytes", item.turbo_max_bytes),
+            ("turboIdleTtlDays", item.turbo_idle_ttl_days),
+            ("turboUntrustedTtlDays", item.turbo_untrusted_ttl_days),
         ] {
             if value.is_some_and(|value| value < 1) {
                 return Err(Invalid(format!("{name} must be at least 1 or null")));
@@ -157,6 +169,9 @@ pub(crate) async fn replace(db: &Db, items: &[Policy]) -> Result<()> {
             idle_ttl_days: Set(item.idle_ttl_days),
             share_across_repos: Set(item.share_across_repos.map(|mode| mode.as_str().to_owned())),
             artifact_retention_days: Set(item.artifact_retention_days),
+            turbo_max_bytes: Set(item.turbo_max_bytes),
+            turbo_idle_ttl_days: Set(item.turbo_idle_ttl_days),
+            turbo_untrusted_ttl_days: Set(item.turbo_untrusted_ttl_days),
             updated_at: Set(updated_at),
         }))
         .exec_without_returning(&tx)
@@ -224,6 +239,15 @@ impl PolicyCache {
         repo: &str,
     ) -> Result<ShareMode> {
         Ok(effective_share(&self.policies(db).await?, owner, repo))
+    }
+
+    /// The turbo limits of an owner.
+    pub(crate) async fn turbo_limits(
+        &self,
+        db: &Db,
+        owner: &str,
+    ) -> Result<super::turbo_store::Limits> {
+        Ok(super::turbo_store::limits(&self.policies(db).await?, owner))
     }
 
     /// The days an artifact of a repository is kept at most.

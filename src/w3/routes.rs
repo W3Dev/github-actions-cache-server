@@ -63,6 +63,13 @@ pub(crate) struct OwnerInput {
     /// Serve the owner's artifact requests here instead of GitHub (default `false`)
     #[serde(default)]
     artifacts: bool,
+    /// Serve the owner's Turborepo remote cache (`/v8`) here (default `false`)
+    #[serde(default)]
+    turbo: bool,
+    /// Lower bound for the owner's token epoch (default `0`). The server keeps the larger of
+    /// this and its own, so the epoch only rises; a dashboard that bumps its epoch sends it here.
+    #[serde(default)]
+    turbo_epoch: i64,
 }
 
 const fn enabled() -> bool {
@@ -88,6 +95,9 @@ pub(crate) struct OwnerView {
     id: String,
     cache: bool,
     artifacts: bool,
+    turbo: bool,
+    /// Turbo tokens minted for an earlier epoch are refused; see `POST /turbo/revoke`
+    turbo_epoch: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -115,6 +125,8 @@ fn allowed_owners(state: &AppState) -> Json<AllowedOwners> {
                 id,
                 cache: features.cache,
                 artifacts: features.artifacts,
+                turbo: features.turbo,
+                turbo_epoch: features.turbo_epoch,
             })
             .collect(),
         env_owner_ids: state.w3.owners.env_ids(),
@@ -175,6 +187,9 @@ pub(crate) async fn put_allowed_owners(
             OwnerFeatures {
                 cache: owner.cache,
                 artifacts: owner.artifacts,
+                turbo: owner.turbo,
+                // `Owners::replace` raises it to the stored one if that is larger.
+                turbo_epoch: owner.turbo_epoch.max(0),
             },
         );
     }
@@ -186,6 +201,7 @@ pub(crate) async fn put_allowed_owners(
                 "id": id,
                 "cache": features.cache,
                 "artifacts": features.artifacts,
+                "turbo": features.turbo,
             }))
             .collect::<Vec<_>>(),
     });
@@ -403,6 +419,10 @@ pub(crate) struct PolicyInput {
     share_across_repos: Option<ShareMode>,
     /// Days a self-hosted artifact is kept at most, see `PolicyView`
     artifact_retention_days: Option<i64>,
+    /// Turbo cap in bytes, see `PolicyView`
+    turbo_max_bytes: Option<i64>,
+    turbo_idle_ttl_days: Option<i64>,
+    turbo_untrusted_ttl_days: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -435,6 +455,14 @@ pub(crate) struct PolicyView {
     /// defers to a less specific policy; without any, 30. Applies to artifacts uploaded after
     /// the change; the cache's other limits never touch artifacts.
     artifact_retention_days: Option<i64>,
+    /// Bytes of turbo artifacts an organization may keep (policies with a repository are
+    /// ignored for turbo); least recently used artifacts are evicted past it. `null` defers to
+    /// the global policy, then 30 GiB
+    turbo_max_bytes: Option<i64>,
+    /// Days a turbo artifact may go unread; `null` defers, then 14
+    turbo_idle_ttl_days: Option<i64>,
+    /// Days an artifact written by an untrusted token may go unread; `null` defers, then 3
+    turbo_untrusted_ttl_days: Option<i64>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -455,6 +483,9 @@ fn policies_view(items: Vec<Policy>) -> Json<PoliciesView> {
                 idle_ttl_days: policy.idle_ttl_days,
                 share_across_repos: policy.share_across_repos,
                 artifact_retention_days: policy.artifact_retention_days,
+                turbo_max_bytes: policy.turbo_max_bytes,
+                turbo_idle_ttl_days: policy.turbo_idle_ttl_days,
+                turbo_untrusted_ttl_days: policy.turbo_untrusted_ttl_days,
             })
             .collect(),
     })
@@ -507,6 +538,9 @@ pub(crate) async fn put_policies(
             idle_ttl_days: item.idle_ttl_days,
             share_across_repos: item.share_across_repos,
             artifact_retention_days: item.artifact_retention_days,
+            turbo_max_bytes: item.turbo_max_bytes,
+            turbo_idle_ttl_days: item.turbo_idle_ttl_days,
+            turbo_untrusted_ttl_days: item.turbo_untrusted_ttl_days,
         })
         .collect();
     policies::validate(&items).map_err(|invalid| ApiError::bad_request(invalid.0))?;
@@ -688,7 +722,7 @@ pub(crate) struct AuditItem {
     /// The `x-actor` header, default `api`
     actor: String,
     /// `delete_cache_entries`, `delete_cache_entry`, `delete_storage_location`, `delete_artifact`,
-    /// `put_policies`, `put_allowed_owners`, or `policy_eviction` (one row per cleanup run that
+    /// `put_policies`, `put_allowed_owners`, `revoke_turbo_tokens`, `purge_turbo_artifacts`, or `policy_eviction` (one row per cleanup run that
     /// evicted entries by policy, actor `cleanup`)
     action: String,
     /// The filters given, as an object (`{"id": ...}` for a single entry); the new list for
@@ -733,5 +767,63 @@ pub(crate) async fn list_audit(
                 deleted_bytes: row.deleted_bytes,
             })
             .collect(),
+    }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurboRevoke {
+    /// Numeric organization id (`repository_owner_id`) of a stored owner
+    #[schema(value_type = String)]
+    owner_id: OwnerId,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurboRevoked {
+    owner_id: String,
+    /// The owner's new token epoch; tokens minted for an earlier one are refused
+    turbo_epoch: i64,
+}
+
+/// Revoke turbo tokens
+///
+/// Raises the turbo token epoch of a stored owner, so that every turbo token minted for an
+/// earlier epoch is refused with 403 from now on. The dashboard mints new tokens with the
+/// returned epoch. The epoch survives restarts and `PUT /allowed-owners`.
+#[utoipa::path(
+    post,
+    path = "/turbo/revoke",
+    tag = "Tenancy",
+    request_body = TurboRevoke,
+    responses((status = 200, body = TurboRevoked), (status = 404, description = "The owner is not stored")),
+)]
+pub(crate) async fn revoke_turbo_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<TurboRevoked>, ApiError> {
+    let request: TurboRevoke = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("Input validation failed: {error}")))?;
+    let owner_id = request.owner_id.0;
+    let Some(turbo_epoch) = state
+        .w3
+        .owners
+        .bump_turbo_epoch(&state.storage.db, &owner_id)
+        .await?
+    else {
+        return Err(ApiError::not_found("Owner is not stored"));
+    };
+    audit::record(
+        &state.storage.db.pool,
+        &audit::actor(actor_header(&headers)),
+        "revoke_turbo_tokens",
+        &serde_json::json!({ "ownerId": owner_id, "turboEpoch": turbo_epoch }),
+        audit::Deleted::default(),
+    )
+    .await?;
+    Ok(Json(TurboRevoked {
+        owner_id,
+        turbo_epoch,
     }))
 }
