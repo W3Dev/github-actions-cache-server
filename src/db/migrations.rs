@@ -13,6 +13,7 @@ mod w3_org_sharing;
 mod w3_owner_features;
 mod w3_policies;
 mod w3_tenancy;
+mod w3_turbo;
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Order, Query, Table};
@@ -38,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(w3_owner_features::Migration),
             Box::new(w3_artifacts::Migration),
             Box::new(w3_entry_order::Migration),
+            Box::new(w3_turbo::Migration),
         ]
     }
 }

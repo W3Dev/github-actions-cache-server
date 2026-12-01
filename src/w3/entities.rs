@@ -20,6 +20,10 @@ pub(crate) mod allowed_owners {
         pub(crate) cache: bool,
         /// Whether the owner's artifact requests are served here instead of by GitHub.
         pub(crate) artifacts: bool,
+        /// Whether the owner's Turborepo remote cache requests are served.
+        pub(crate) turbo: bool,
+        /// Turbo tokens minted for an older epoch are refused; bumping it revokes them all.
+        pub(crate) turbo_epoch: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -139,6 +143,39 @@ pub(crate) mod artifacts {
         /// Milliseconds since the Unix epoch.
         pub(crate) created_at: i64,
         pub(crate) expires_at: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod turbo_artifacts {
+    use sea_orm::entity::prelude::*;
+
+    /// A Turborepo remote cache artifact. Its bytes are at `turbo/<ownerId>/<hash>/blob`.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_turbo_artifacts", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) owner_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) hash: String,
+        pub(crate) size_bytes: i64,
+        /// `x-artifact-duration`: how long the task took, in milliseconds.
+        pub(crate) duration_ms: i64,
+        /// `x-artifact-tag`, echoed as the client sent it.
+        pub(crate) tag: Option<String>,
+        /// `x-artifact-sha`, as the client sent it.
+        pub(crate) sha: Option<String>,
+        pub(crate) dirty_hash: Option<String>,
+        /// SHA-256 of the stored bytes, computed while streaming the upload.
+        pub(crate) content_sha256: String,
+        /// The repository of the writing token, when it had one; for usage only.
+        pub(crate) repo_id: Option<String>,
+        /// Whether a token trusted to write (not a read-only one) stored it.
+        pub(crate) trusted: bool,
+        pub(crate) created_at: i64,
+        pub(crate) last_accessed_at: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

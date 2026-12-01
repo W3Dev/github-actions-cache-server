@@ -140,8 +140,8 @@ async fn the_runtime_allowlist_is_managed_through_the_api_and_persisted() {
         json!({
             "ownerIds": ["7", OTHER],
             "owners": [
-                { "id": "7", "cache": true, "artifacts": false },
-                { "id": OTHER, "cache": true, "artifacts": false },
+                { "id": "7", "cache": true, "artifacts": false, "turbo": false, "turboEpoch": 0 },
+                { "id": OTHER, "cache": true, "artifacts": false, "turbo": false, "turboEpoch": 0 },
             ],
             "envOwnerIds": [ALLOWED],
             "enforced": true,
@@ -252,9 +252,9 @@ async fn owners_carry_a_flag_per_feature() {
     assert_eq!(
         updated["owners"],
         json!([
-            { "id": ALLOWED, "cache": true, "artifacts": true },
-            { "id": "7", "cache": false, "artifacts": true },
-            { "id": OTHER, "cache": false, "artifacts": false },
+            { "id": ALLOWED, "cache": true, "artifacts": true, "turbo": false, "turboEpoch": 0 },
+            { "id": "7", "cache": false, "artifacts": true, "turbo": false, "turboEpoch": 0 },
+            { "id": OTHER, "cache": false, "artifacts": false, "turbo": false, "turboEpoch": 0 },
         ]),
         "`owners` wins over `ownerIds`; cache defaults on, artifacts off"
     );

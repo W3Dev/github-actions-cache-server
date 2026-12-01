@@ -37,6 +37,10 @@ The server refuses to start on invalid configuration. A missing required value o
 | [`EVENTS_RETENTION_DAYS`](#events_retention_days) | `30` |
 | [`EVENT_QUEUE_CAPACITY`](#event_queue_capacity) | `10000` |
 | [`LOOKUP_DEADLINE_MS`](#lookup_deadline_ms) | `0` (off) |
+| [`TURBO_ENABLED`](#turborepo-remote-cache) | `false` |
+| [`TURBO_TOKEN_SECRET`](#turborepo-remote-cache) | none |
+| [`TURBO_TOKEN_SECRET_PREVIOUS`](#turborepo-remote-cache) | none |
+| [`TURBO_MAX_ARTIFACT_BYTES`](#turborepo-remote-cache) | `2147483648` |
 
 ## Server
 
@@ -264,6 +268,15 @@ Events wait in memory for a background writer that inserts them in batches of up
 - Default: `0` (off)
 
 How long `GetCacheEntryDownloadURL` may take. A lookup that exceeds it is answered as a cache miss (`ok: false`), so a job restores nothing and continues instead of stalling behind a slow database or storage backend, and a `lookup_timeout` event is recorded. The lookup is dropped at the deadline; it is safe to drop at any point: its database changes are single transactions that roll back, and a direct-download lease it took is released at once. A timed-out lookup therefore leaves no lease, row or counter behind. Saves and downloads are not affected.
+
+### Turborepo remote cache
+
+Off unless `TURBO_ENABLED=true`; off, every path under `/v8` answers 404. Turning it on requires `TURBO_TOKEN_SECRET` (at least 32 bytes). An owner uses it only with the `turbo` flag of `PUT /management-api/allowed-owners` (default `false`).
+
+- `GET`, `HEAD` and `PUT /v8/artifacts/{hash}`, `POST /v8/artifacts` (batch query `{"hashes":[...]}`), `POST /v8/artifacts/events` (accepted and discarded) and `GET /v8/artifacts/status` speak the protocol of the `turbo` client. The bytes are stored under `turbo/<ownerId>/<hash>/blob`, the metadata in `w3_turbo_artifacts` with the key `(ownerId, hash)`. The tenant is the owner of the token; `teamId` and `slug` are ignored.
+- `Authorization: Bearer <jwt>`: an HS256 token with `iss` `zr-dashboard`, `aud` `zr-turbo`, `own` (numeric owner id), `mode` (`rw` or `ro`), `exp`, `ep` (the owner's epoch) and optionally `repo`, `lease` and `run`. The header `kid` (`current` or `previous`) picks `TURBO_TOKEN_SECRET` or `TURBO_TOKEN_SECRET_PREVIOUS`; without a `kid` both are tried. To rotate a key, move it to `..._PREVIOUS`, set a new `TURBO_TOKEN_SECRET`, and remove the old one when its tokens have expired.
+- Answers: `401` for a missing, malformed, wrongly signed or expired token; `403` with `remote_caching_disabled` for an owner without the flag or a token of a revoked epoch (turbo stops asking for the rest of its run); `403` with `forbidden` for a `PUT` with a `ro` token; `404` for an unknown hash; `413` above `TURBO_MAX_ARTIFACT_BYTES` (default 2 GiB).
+- `POST /management-api/turbo/revoke` with `{"ownerId":"174719341"}` raises the owner's `turboEpoch` and returns it; tokens minted for an older epoch are refused. `PUT /allowed-owners` keeps the epoch.
 
 ### Policies
 

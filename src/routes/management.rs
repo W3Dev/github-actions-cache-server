@@ -743,6 +743,7 @@ pub(super) fn router(config: &Config) -> Router<AppState> {
         .routes(routes!(get_storage_location, delete_storage_location))
         .routes(routes!(w3::get_allowed_owners, w3::put_allowed_owners))
         .routes(routes!(w3::list_events))
+        .routes(routes!(w3::revoke_turbo_tokens))
         .routes(routes!(w3::get_policies, w3::put_policies))
         .routes(routes!(w3::get_usage))
         .routes(routes!(w3::list_audit))

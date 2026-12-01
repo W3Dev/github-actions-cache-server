@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{PoisonError, RwLock};
 
 use sea_orm::ActiveValue::Set;
-use sea_orm::{EntityTrait as _, QueryOrder as _, TransactionTrait as _};
+use sea_orm::{
+    ActiveModelTrait as _, EntityTrait as _, IntoActiveModel as _, QueryOrder as _,
+    TransactionTrait as _,
+};
 
 use super::config::W3Config;
 use super::entities::allowed_owners;
@@ -23,6 +26,10 @@ pub(crate) struct OwnerFeatures {
     pub(crate) cache: bool,
     /// Its artifact requests are served here; `false` hands them to GitHub.
     pub(crate) artifacts: bool,
+    /// Its Turborepo remote cache requests are served here.
+    pub(crate) turbo: bool,
+    /// Turbo tokens of an older epoch are refused. Set by the server, never by an update.
+    pub(crate) turbo_epoch: i64,
 }
 
 impl OwnerFeatures {
@@ -30,6 +37,8 @@ impl OwnerFeatures {
     pub(crate) const CACHE_ONLY: Self = Self {
         cache: true,
         artifacts: false,
+        turbo: false,
+        turbo_epoch: 0,
     };
 }
 
@@ -52,6 +61,8 @@ async fn stored_owners(db: &Db) -> Result<BTreeMap<String, OwnerFeatures>> {
                 OwnerFeatures {
                     cache: owner.cache,
                     artifacts: owner.artifacts,
+                    turbo: owner.turbo,
+                    turbo_epoch: owner.turbo_epoch,
                 },
             )
         })
@@ -83,7 +94,7 @@ impl Owners {
         match (stored, self.from_env.contains(owner_id)) {
             (Some(stored), true) => Some(OwnerFeatures {
                 cache: true,
-                artifacts: stored.artifacts,
+                ..stored
             }),
             (Some(stored), false) => Some(stored),
             (None, true) => Some(OwnerFeatures::CACHE_ONLY),
@@ -109,6 +120,41 @@ impl Owners {
             .is_some_and(|features| features.artifacts)
     }
 
+    /// The token epoch of `owner_id` if its Turborepo remote cache is on; `None` otherwise, also
+    /// for an owner that is not listed. Opt-in like artifacts, whether or not the allowlist is
+    /// required.
+    pub(crate) fn turbo_epoch(&self, owner_id: &str) -> Option<i64> {
+        self.features(owner_id)
+            .filter(|features| features.turbo)
+            .map(|features| features.turbo_epoch)
+    }
+
+    /// Revokes every turbo token of a stored owner by raising its epoch; returns the new one, or
+    /// `None` when the owner is not stored.
+    pub(crate) async fn bump_turbo_epoch(&self, db: &Db, owner_id: &str) -> Result<Option<i64>> {
+        let tx = db.pool.begin().await?;
+        let Some(row) = allowed_owners::Entity::find_by_id(owner_id)
+            .one(&tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let epoch = row.turbo_epoch.saturating_add(1);
+        let mut active = row.into_active_model();
+        active.turbo_epoch = Set(epoch);
+        active.update(&tx).await?;
+        tx.commit().await?;
+        if let Some(features) = self
+            .stored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(owner_id)
+        {
+            features.turbo_epoch = epoch;
+        }
+        Ok(Some(epoch))
+    }
+
     pub(crate) fn env_ids(&self) -> Vec<String> {
         self.from_env.iter().cloned().collect()
     }
@@ -128,6 +174,15 @@ impl Owners {
         db: &Db,
         owners: BTreeMap<String, OwnerFeatures>,
     ) -> Result<()> {
+        // The epoch only ever rises, through `bump_turbo_epoch`; a replacement keeps the one an
+        // owner has, so that it cannot un-revoke tokens.
+        let mut owners = owners;
+        {
+            let current = self.stored.read().unwrap_or_else(PoisonError::into_inner);
+            for (owner_id, features) in &mut owners {
+                features.turbo_epoch = current.get(owner_id).map_or(0, |old| old.turbo_epoch);
+            }
+        }
         let tx = db.pool.begin().await?;
         allowed_owners::Entity::delete_many().exec(&tx).await?;
         if !owners.is_empty() {
@@ -138,6 +193,8 @@ impl Owners {
                     added_at: Set(added_at),
                     cache: Set(features.cache),
                     artifacts: Set(features.artifacts),
+                    turbo: Set(features.turbo),
+                    turbo_epoch: Set(features.turbo_epoch),
                 }
             }))
             .exec_without_returning(&tx)
