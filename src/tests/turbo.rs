@@ -925,3 +925,91 @@ async fn turbo_policy_limits_are_validated_and_listed() {
     assert_eq!(item["turboIdleTtlDays"], 9);
     assert_eq!(item["turboUntrustedTtlDays"], 2);
 }
+
+async fn put_owners(server: &TestServer, owners: &serde_json::Value) -> serde_json::Value {
+    let response = manage(
+        server,
+        Method::PUT,
+        "/allowed-owners",
+        Some(json!({ "owners": owners })),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn an_epoch_from_the_dashboard_raises_the_servers_and_never_lowers_it() {
+    let server = server().await;
+    let old = token(OWNER, "rw");
+    assert_eq!(put(&server, &old, "h", b"x".to_vec()).await.status(), 200);
+
+    let listed = put_owners(
+        &server,
+        &json!([{ "id": OWNER, "turbo": true, "turboEpoch": 3 }]),
+    )
+    .await;
+    assert_eq!(listed["owners"][0]["turboEpoch"], 3);
+    assert_eq!(get(&server, &old, "h").await.status(), 403, "ep 0 revoked");
+    let current = token_with(SECRET, OWNER, "rw", 3, 3600);
+    assert_eq!(get(&server, &current, "h").await.status(), 200);
+    // A token minted for a later epoch than the server knows is accepted: it is signed by the
+    // dashboard, which only ever raises the epoch.
+    let ahead = token_with(SECRET, OWNER, "rw", 4, 3600);
+    assert_eq!(get(&server, &ahead, "h").await.status(), 200, "ahead");
+
+    // A lower or missing epoch in a later update does not lower it.
+    let lower = put_owners(
+        &server,
+        &json!([{ "id": OWNER, "turbo": true, "turboEpoch": 1 }]),
+    )
+    .await;
+    assert_eq!(lower["owners"][0]["turboEpoch"], 3);
+    let missing = put_owners(&server, &json!([{ "id": OWNER, "turbo": true }])).await;
+    assert_eq!(missing["owners"][0]["turboEpoch"], 3);
+}
+
+#[tokio::test]
+async fn an_owner_removed_and_listed_again_keeps_its_epoch() {
+    let server = server().await;
+    let before = token(OWNER, "rw");
+    let revoked = manage(
+        &server,
+        Method::POST,
+        "/turbo/revoke",
+        Some(json!({ "ownerId": OWNER })),
+    )
+    .await;
+    assert_eq!(revoked.status(), 200);
+
+    put_owners(&server, &json!([{ "id": OTHER_OWNER, "turbo": true }])).await;
+    let readded = put_owners(
+        &server,
+        &json!([{ "id": OWNER, "turbo": true }, { "id": OTHER_OWNER, "turbo": true }]),
+    )
+    .await;
+    let epoch = readded["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|owner| owner["id"] == OWNER)
+        .unwrap()["turboEpoch"]
+        .clone();
+    assert_eq!(epoch, 1, "the epoch survived the removal");
+    assert_eq!(
+        get(&server, &before, "h").await.status(),
+        403,
+        "still revoked"
+    );
+}
+
+#[tokio::test]
+async fn the_length_sent_is_that_of_the_stored_bytes() {
+    let server = server().await;
+    let rw = token(OWNER, "rw");
+    assert_eq!(put(&server, &rw, "h", vec![1; 10]).await.status(), 200);
+    assert_eq!(put(&server, &rw, "h", vec![2; 25]).await.status(), 200);
+    let response = get(&server, &rw, "h").await;
+    assert_eq!(response.headers()["content-length"], "25");
+    assert_eq!(response.bytes().await.unwrap().to_vec(), vec![2; 25]);
+}

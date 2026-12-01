@@ -14,6 +14,7 @@ mod w3_owner_features;
 mod w3_policies;
 mod w3_tenancy;
 mod w3_turbo;
+mod w3_turbo_epochs;
 mod w3_turbo_policies;
 
 use sea_orm::ActiveValue::Set;
@@ -42,6 +43,7 @@ impl MigratorTrait for Migrator {
             Box::new(w3_entry_order::Migration),
             Box::new(w3_turbo::Migration),
             Box::new(w3_turbo_policies::Migration),
+            Box::new(w3_turbo_epochs::Migration),
         ]
     }
 }

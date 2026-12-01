@@ -29,6 +29,23 @@ pub(crate) mod allowed_owners {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub(crate) mod turbo_epochs {
+    use sea_orm::entity::prelude::*;
+
+    /// The epoch an owner had when it was removed from the stored list; listing it again starts
+    /// from here, so that tokens revoked earlier stay revoked.
+    #[sea_orm::model]
+    #[derive(Debug, Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "w3_turbo_epochs", rename_all = "camelCase")]
+    pub(crate) struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub(crate) owner_id: String,
+        pub(crate) turbo_epoch: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub(crate) mod events {
     use sea_orm::entity::prelude::*;
 

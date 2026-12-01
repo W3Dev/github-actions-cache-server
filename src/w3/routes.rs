@@ -66,6 +66,10 @@ pub(crate) struct OwnerInput {
     /// Serve the owner's Turborepo remote cache (`/v8`) here (default `false`)
     #[serde(default)]
     turbo: bool,
+    /// Lower bound for the owner's token epoch (default `0`). The server keeps the larger of
+    /// this and its own, so the epoch only rises; a dashboard that bumps its epoch sends it here.
+    #[serde(default)]
+    turbo_epoch: i64,
 }
 
 const fn enabled() -> bool {
@@ -184,8 +188,8 @@ pub(crate) async fn put_allowed_owners(
                 cache: owner.cache,
                 artifacts: owner.artifacts,
                 turbo: owner.turbo,
-                // Kept by `Owners::replace`.
-                turbo_epoch: 0,
+                // `Owners::replace` raises it to the stored one if that is larger.
+                turbo_epoch: owner.turbo_epoch.max(0),
             },
         );
     }

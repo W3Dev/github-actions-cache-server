@@ -8,6 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{PoisonError, RwLock};
 
+use sea_orm::sea_query::OnConflict;
+use tokio::sync::Mutex;
+
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait as _, EntityTrait as _, IntoActiveModel as _, QueryOrder as _,
@@ -15,7 +18,7 @@ use sea_orm::{
 };
 
 use super::config::W3Config;
-use super::entities::allowed_owners;
+use super::entities::{allowed_owners, turbo_epochs};
 use crate::db::{Db, now_ms};
 use crate::error::Result;
 
@@ -28,7 +31,8 @@ pub(crate) struct OwnerFeatures {
     pub(crate) artifacts: bool,
     /// Its Turborepo remote cache requests are served here.
     pub(crate) turbo: bool,
-    /// Turbo tokens of an older epoch are refused. Set by the server, never by an update.
+    /// Turbo tokens of an older epoch are refused. It only rises: an update supplies a lower
+    /// bound, and the larger of that and the stored epoch is kept.
     pub(crate) turbo_epoch: i64,
 }
 
@@ -47,6 +51,8 @@ pub(crate) struct Owners {
     required: bool,
     from_env: BTreeSet<String>,
     stored: RwLock<BTreeMap<String, OwnerFeatures>>,
+    /// Serializes changes, so that an epoch read in a transaction is not stale when written.
+    writers: Mutex<()>,
 }
 
 async fn stored_owners(db: &Db) -> Result<BTreeMap<String, OwnerFeatures>> {
@@ -75,6 +81,7 @@ impl Owners {
             required: config.require_owner_allowlist,
             from_env: config.allowed_owner_ids.clone(),
             stored: RwLock::new(stored_owners(db).await?),
+            writers: Mutex::new(()),
         })
     }
 
@@ -132,6 +139,7 @@ impl Owners {
     /// Revokes every turbo token of a stored owner by raising its epoch; returns the new one, or
     /// `None` when the owner is not stored.
     pub(crate) async fn bump_turbo_epoch(&self, db: &Db, owner_id: &str) -> Result<Option<i64>> {
+        let _writer = self.writers.lock().await;
         let tx = db.pool.begin().await?;
         let Some(row) = allowed_owners::Entity::find_by_id(owner_id)
             .one(&tx)
@@ -174,16 +182,47 @@ impl Owners {
         db: &Db,
         owners: BTreeMap<String, OwnerFeatures>,
     ) -> Result<()> {
-        // The epoch only ever rises, through `bump_turbo_epoch`; a replacement keeps the one an
-        // owner has, so that it cannot un-revoke tokens.
+        // The epoch only ever rises: an owner keeps the larger of what the update supplies, what
+        // is stored and what it had when it was last removed, so that no update un-revokes tokens.
         let mut owners = owners;
-        {
-            let current = self.stored.read().unwrap_or_else(PoisonError::into_inner);
-            for (owner_id, features) in &mut owners {
-                features.turbo_epoch = current.get(owner_id).map_or(0, |old| old.turbo_epoch);
-            }
-        }
+        let _writer = self.writers.lock().await;
         let tx = db.pool.begin().await?;
+        let previous = allowed_owners::Entity::find().all(&tx).await?;
+        let floors: BTreeMap<String, i64> = turbo_epochs::Entity::find()
+            .all(&tx)
+            .await?
+            .into_iter()
+            .map(|floor| (floor.owner_id, floor.turbo_epoch))
+            .collect();
+        for (owner_id, features) in &mut owners {
+            let stored = previous
+                .iter()
+                .find(|row| &row.owner_id == owner_id)
+                .map_or(0, |row| row.turbo_epoch);
+            let floor = floors.get(owner_id).copied().unwrap_or(0);
+            features.turbo_epoch = features.turbo_epoch.max(stored).max(floor);
+        }
+        // Remember the epoch of owners that leave the list.
+        for row in previous
+            .iter()
+            .filter(|row| row.turbo_epoch > 0 && !owners.contains_key(&row.owner_id))
+        {
+            turbo_epochs::Entity::insert(turbo_epochs::ActiveModel {
+                owner_id: Set(row.owner_id.clone()),
+                turbo_epoch: Set(row.turbo_epoch),
+            })
+            .on_conflict(
+                OnConflict::column(turbo_epochs::Column::OwnerId)
+                    .value(
+                        turbo_epochs::Column::TurboEpoch,
+                        row.turbo_epoch
+                            .max(floors.get(&row.owner_id).copied().unwrap_or(0)),
+                    )
+                    .to_owned(),
+            )
+            .exec_without_returning(&tx)
+            .await?;
+        }
         allowed_owners::Entity::delete_many().exec(&tx).await?;
         if !owners.is_empty() {
             let added_at = now_ms();
